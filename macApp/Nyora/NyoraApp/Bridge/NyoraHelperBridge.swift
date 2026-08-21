@@ -1,5 +1,21 @@
 import Foundation
 
+protocol NyoraBackupTransport: Sendable {
+    func data(for request: URLRequest) async throws -> (Data, URLResponse)
+}
+
+struct URLSessionBackupTransport: NyoraBackupTransport {
+    private let session: URLSession
+
+    init(session: URLSession = URLSession(configuration: .ephemeral)) {
+        self.session = session
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await session.data(for: request)
+    }
+}
+
 struct SyncPushResult: Sendable {
     let favs: Bool
     let history: Bool
@@ -74,6 +90,15 @@ actor NyoraHelperBridge {
     private var baseUrl: URL?
     private var stateHandler: (@Sendable (HelperState) async -> Void)?
     private let launcher = HelperLauncher()
+    private let backupTransport: any NyoraBackupTransport
+
+    init(
+        backupTransport: any NyoraBackupTransport = URLSessionBackupTransport(),
+        baseURL: URL? = nil
+    ) {
+        self.backupTransport = backupTransport
+        self.baseUrl = baseURL
+    }
 
     // MARK: Lifecycle
 
@@ -480,28 +505,76 @@ actor NyoraHelperBridge {
     // MARK: Backup
 
     func backupExport() async throws -> Data {
-        guard let base = baseUrl else { throw HelperError(error: "Helper not connected") }
-        let url = base.appendingPathComponent("backup/export")
-        let (data, response) = try await session.data(from: url)
-        guard let http = response as? HTTPURLResponse, http.statusCode < 400 else {
-            throw HelperError(error: "Export failed")
-        }
-        return data
+        try await backupRequest(path: "backup/export", method: "GET")
     }
 
-    func backupImport(_ data: Data) async throws -> HelperBackupImportResult {
+    func backupPlan(_ data: Data, mode: HelperRestoreMode) async throws -> HelperRestorePlan {
+        let response = try await backupRequest(
+            path: "backup/plan",
+            method: "POST",
+            body: data,
+            mode: mode
+        )
+        return try decodeBackupResponse(HelperRestorePlan.self, from: response, operation: "Plan")
+    }
+
+    func backupApply(_ data: Data, mode: HelperRestoreMode) async throws -> HelperBackupImportResult {
+        let response = try await backupRequest(
+            path: "backup/import",
+            method: "POST",
+            body: data,
+            mode: mode
+        )
+        return try decodeBackupResponse(HelperBackupImportResult.self, from: response, operation: "Import")
+    }
+
+    private func backupRequest(
+        path: String,
+        method: String,
+        body: Data? = nil,
+        mode: HelperRestoreMode? = nil
+    ) async throws -> Data {
         guard let base = baseUrl else { throw HelperError(error: "Helper not connected") }
-        let url = base.appendingPathComponent("backup/import")
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = data
-        let (respData, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse, http.statusCode < 400 else {
-            if let err = try? JSONDecoder().decode(HelperError.self, from: respData) { throw err }
-            throw HelperError(error: "Import failed")
+        var components = URLComponents(
+            url: base.appendingPathComponent(path),
+            resolvingAgainstBaseURL: false
+        )
+        if let mode {
+            components?.queryItems = [URLQueryItem(name: "mode", value: mode.rawValue)]
         }
-        return try JSONDecoder().decode(HelperBackupImportResult.self, from: respData)
+        guard let url = components?.url else { throw HelperError(error: "Bad helper URL") }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        if body != nil {
+            req.setValue("application/vnd.nyora.backup", forHTTPHeaderField: "Content-Type")
+        }
+        req.httpBody = body
+        let (responseData, response) = try await backupTransport.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw HelperError(error: "Non-HTTP backup response")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            if let error = try? JSONDecoder().decode(HelperError.self, from: responseData) {
+                throw error
+            }
+            throw HelperError(error: "Backup request failed with HTTP \(http.statusCode)")
+        }
+        return responseData
+    }
+
+    private func decodeBackupResponse<T: Decodable>(
+        _ type: T.Type,
+        from data: Data,
+        operation: String
+    ) throws -> T {
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            if let helperError = try? JSONDecoder().decode(HelperError.self, from: data) {
+                throw helperError
+            }
+            throw HelperError(error: "\(operation) response was invalid")
+        }
     }
 
     // MARK: Filters

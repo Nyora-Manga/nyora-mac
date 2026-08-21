@@ -7,9 +7,34 @@ plugins {
     id("app.cash.sqldelight") version "2.1.0"
 }
 
-// Engine source lives in the nyora-shared submodule — one source of truth across
-// the mac/linux/windows desktop apps. This module compiles it via srcDirs.
-val sharedSrc = "${rootProject.projectDir}/nyora-shared/src"
+// Prefer the workspace checkout during cross-repo development; standalone clones and CI use the
+// pinned data-driven submodule so release builds remain reproducible.
+val siblingDataDrivenRoot = rootProject.projectDir.resolve("../nyora-shared-datadriven")
+val usePinnedDataDriven = providers.gradleProperty("nyoraSharedUsePinned")
+    .map(String::toBoolean)
+    .getOrElse(false)
+val dataDrivenRoot = if (!usePinnedDataDriven && siblingDataDrivenRoot.resolve("src").isDirectory) {
+    siblingDataDrivenRoot
+} else {
+    rootProject.projectDir.resolve("nyora-shared")
+}
+check(dataDrivenRoot.resolve("src").isDirectory) {
+    "Missing nyora-shared-datadriven sources at $dataDrivenRoot; initialize the nyora-shared submodule"
+}
+val sharedSrc = dataDrivenRoot.resolve("src").path
+val dataDrivenResDir = layout.buildDirectory.dir("generated/datadriven-res")
+
+val bundleDataDrivenCatalogue = tasks.register<Copy>("bundleDataDrivenCatalogue") {
+    from(
+        dataDrivenRoot.resolve("data/catalogue.json"),
+        dataDrivenRoot.resolve("data/blocked-sources.json"),
+    )
+    into(dataDrivenResDir.map { it.dir("nyora") })
+}
+
+tasks.matching { it.name == "jvmProcessResources" }.configureEach {
+    dependsOn(bundleDataDrivenCatalogue)
+}
 
 sqldelight {
     databases {
@@ -24,6 +49,10 @@ kotlin {
     jvmToolchain(17)
 
     jvm()
+
+    compilerOptions {
+        freeCompilerArgs.add("-Xnon-local-break-continue")
+    }
 
     // macOS native XCFramework targets are only valid on a macOS host.
     // On Linux/Windows we skip them so the JVM-only build path works unchanged.
@@ -54,17 +83,27 @@ kotlin {
             }
         }
         val jvmMain by getting {
-            kotlin.srcDirs("$sharedSrc/jvmMain/kotlin")
-            resources.srcDirs("$sharedSrc/jvmMain/resources")
+            kotlin.srcDirs(
+                "$sharedSrc/jvmMain/kotlin",
+                dataDrivenRoot.resolve("data/engine").path,
+                dataDrivenRoot.resolve("data/src/main/kotlin").path,
+            )
+            resources.srcDirs("$sharedSrc/jvmMain/resources", dataDrivenResDir)
             dependencies {
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
-                implementation("org.graalvm.js:js:24.1.2")
-                implementation("org.graalvm.sdk:graal-sdk:24.1.2")
                 implementation("app.cash.sqldelight:sqlite-driver:2.1.0")
-                // OkHttp 4 — required by nyora parsers and our LoaderContext impl.
-                implementation("com.squareup.okhttp3:okhttp:4.12.0")
-                implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0")
-                implementation("org.jsoup:jsoup:1.17.2")
+                implementation("com.squareup.okhttp3:okhttp:5.1.0")
+                implementation("com.squareup.okhttp3:okhttp-dnsoverhttps:5.1.0")
+                implementation("org.jsoup:jsoup:1.21.2")
+                implementation("com.github.clquwu:kotatsu-parsers-redo:59c033ecfd")
+                implementation("org.json:json:20240303")
+            }
+        }
+        val jvmTest by getting {
+            dependencies {
+                implementation(kotlin("test"))
+                implementation("com.squareup.okhttp3:mockwebserver3:5.1.0")
+                implementation("com.squareup.okhttp3:okhttp-tls:5.1.0")
             }
         }
         if (isMacOS) {

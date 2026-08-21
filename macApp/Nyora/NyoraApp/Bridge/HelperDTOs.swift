@@ -315,10 +315,33 @@ struct HelperAlternativeMatch: Decodable, Hashable, Identifiable {
     var id: String { sourceId + "/" + manga.id }
 }
 
-struct HelperBackupImportResult: Decodable {
+enum HelperRestoreMode: String, Codable, CaseIterable, Sendable {
+    case merge
+    case replace
+}
+
+struct HelperRestoreSectionPlan: Decodable, Equatable, Sendable {
+    let additions: Int
+    let updates: Int
+    let deletions: Int
+    let unchanged: Int
+}
+
+struct HelperRestorePlan: Decodable, Equatable, Sendable {
+    let mode: HelperRestoreMode
+    let archiveId: String
+    let createdAt: String
+    let platform: String
+    let sections: [String: HelperRestoreSectionPlan]
+    let unresolvedSources: [String]
+    let omissions: [String: Int]
+    let warnings: [String]
+}
+
+struct HelperBackupImportResult: Decodable, Equatable, Sendable {
     let ok: Bool
-    let importedFavourites: Int
-    let importedHistory: Int
+    let plan: HelperRestorePlan
+    let applied: [String: Int]
 }
 
 struct HelperSourceFilters: Decodable {

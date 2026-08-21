@@ -2426,10 +2426,12 @@ private struct ColorSchemePreviewCard: View {
 struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @Environment(\.colorScheme) private var colorScheme
+    @StateObject private var backupSession = NyoraBackupRestoreSession()
     @State private var selected: SettingsCategory = .appearance
     @State private var syncPassword: String = ""
     @State private var cacheUsageBytes: Int = 0
     @State private var dbSizeBytes: Int = 0
+    @State private var isBackupPreviewPresented = false
 
     var body: some View {
         HSplitView {
@@ -2445,6 +2447,13 @@ struct SettingsView: View {
         .task {
             cacheUsageBytes = URLCache.shared.currentDiskUsage
             dbSizeBytes = (try? FileManager.default.attributesOfItem(atPath: dbPath)[.size] as? Int) ?? 0
+        }
+        .sheet(isPresented: $isBackupPreviewPresented) {
+            BackupRestorePreviewView(
+                session: backupSession,
+                isPresented: $isBackupPreviewPresented
+            )
+            .environmentObject(appState)
         }
     }
 
@@ -2893,13 +2902,13 @@ struct SettingsView: View {
     private var backupSection: some View {
         VStack(spacing: 12) {
             settingGroup("Manual backup") {
-                buttonRow("Export library…", systemImage: "square.and.arrow.up") {
+                buttonRow("Create backup…", systemImage: "square.and.arrow.up") {
                     Task { @MainActor in await exportBackup() }
                 }
-                buttonRow("Import library…", systemImage: "square.and.arrow.down") {
+                buttonRow("Restore backup…", systemImage: "square.and.arrow.down") {
                     Task { @MainActor in await importBackup() }
                 }
-                Text("Saves favourites, history, categories, and bookmarks to a single JSON file. Downloaded images are not included.")
+                Text("Creates a portable .nyorabk archive for your library, history, categories, bookmarks, tracking, and portable preferences. Downloads, credentials, and device-only settings are not included.")
                     .font(.caption).foregroundStyle(.secondary)
                     .padding(.horizontal, 14).padding(.bottom, 10)
             }
@@ -3047,10 +3056,13 @@ struct SettingsView: View {
     private func exportBackup() async {
         do {
             let data = try await appState.helper.backupExport()
+            guard let contentType = NyoraBackupFileContract.contentType else {
+                throw HelperError(error: "This system cannot register the Nyora backup file type")
+            }
             let panel = NSSavePanel()
-            panel.title = "Export Nyora library"
-            panel.nameFieldStringValue = "nyora-backup.json"
-            panel.allowedContentTypes = [.json]
+            panel.title = "Create Nyora backup"
+            panel.nameFieldStringValue = "nyora-backup.\(NyoraBackupFileContract.filenameExtension)"
+            panel.allowedContentTypes = [contentType]
             if panel.runModal() == .OK, let url = panel.url {
                 try data.write(to: url)
                 appState.statusMessage = "Backup saved to \(url.lastPathComponent)"
@@ -3062,7 +3074,30 @@ struct SettingsView: View {
 
     @MainActor
     private func importBackup() async {
-        _ = await appState.importBackup()
+        guard let contentType = NyoraBackupFileContract.contentType else {
+            appState.statusMessage = "Restore failed: Nyora backup file type is unavailable"
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "Restore Nyora backup"
+        panel.allowedContentTypes = [contentType]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try await Task.detached(priority: .userInitiated) {
+                try Data(contentsOf: url)
+            }.value
+            await backupSession.preview(data) { archive, mode in
+                try await appState.helper.backupPlan(archive, mode: mode)
+            }
+            if backupSession.plan != nil {
+                isBackupPreviewPresented = true
+            } else {
+                appState.statusMessage = "Restore validation failed: \(backupSession.errorMessage ?? "Unknown error")"
+            }
+        } catch {
+            appState.statusMessage = "Restore validation failed: \(error.localizedDescription)"
+        }
     }
 
     // MARK: - Components
@@ -3293,6 +3328,148 @@ private struct SettingsButtonRow: View {
                 .frame(height: 0.5)
         }
         .onHover { isHovered = $0 }
+    }
+}
+
+@MainActor
+private struct BackupRestorePreviewView: View {
+    @EnvironmentObject private var appState: AppState
+    @ObservedObject var session: NyoraBackupRestoreSession
+    @Binding var isPresented: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Restore backup").font(.title2.bold())
+                Spacer()
+                if session.isWorking { ProgressView().controlSize(.small) }
+            }
+
+            Picker("Restore mode", selection: modeBinding) {
+                Text("Merge").tag(HelperRestoreMode.merge)
+                Text("Replace").tag(HelperRestoreMode.replace)
+            }
+            .pickerStyle(.segmented)
+            .disabled(session.isWorking || session.result != nil)
+
+            if let plan = session.plan {
+                Text("Created \(plan.createdAt) on \(plan.platform)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(plan.sections.keys.sorted(), id: \.self) { section in
+                            if let counts = plan.sections[section] {
+                                HStack {
+                                    Text(section).font(.headline)
+                                    Spacer()
+                                    Text("+\(counts.additions)  ~\(counts.updates)  −\(counts.deletions)  =\(counts.unchanged)")
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        if !plan.unresolvedSources.isEmpty {
+                            restoreNotice(
+                                title: "Unresolved sources",
+                                values: plan.unresolvedSources
+                            )
+                        }
+                        if !plan.warnings.isEmpty {
+                            restoreNotice(title: "Warnings", values: plan.warnings)
+                        }
+                        if !plan.omissions.isEmpty {
+                            restoreNotice(
+                                title: "Omitted portable data",
+                                values: plan.omissions.keys.sorted().map {
+                                    "\($0): \(plan.omissions[$0] ?? 0)"
+                                }
+                            )
+                        }
+                    }
+                }
+                .frame(minHeight: 180, maxHeight: 360)
+            }
+
+            if session.mode == .replace, session.result == nil {
+                Toggle(
+                    "I understand Replace will make portable data match this backup.",
+                    isOn: Binding(
+                        get: { session.replaceConfirmed },
+                        set: { session.setReplaceConfirmed($0) }
+                    )
+                )
+            }
+
+            if let error = session.errorMessage {
+                Text(error).foregroundStyle(.red).font(.callout)
+            }
+
+            if let result = session.result {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Restore complete").font(.headline)
+                    ForEach(result.applied.keys.sorted(), id: \.self) { section in
+                        Text("\(section): \(result.applied[section] ?? 0) applied")
+                            .font(.caption)
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button(session.result == nil ? "Cancel" : "Done") {
+                    isPresented = false
+                }
+                if session.result == nil {
+                    Button(session.mode == .merge ? "Merge" : "Replace", role: session.mode == .replace ? .destructive : nil) {
+                        Task { await applyRestore() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!session.canApply)
+                }
+            }
+        }
+        .padding(24)
+        .frame(minWidth: 560, minHeight: 440)
+    }
+
+    private var modeBinding: Binding<HelperRestoreMode> {
+        Binding(
+            get: { session.mode },
+            set: { selectedMode in
+                guard selectedMode != session.mode else { return }
+                Task {
+                    await session.selectMode(selectedMode) { archive, mode in
+                        try await appState.helper.backupPlan(archive, mode: mode)
+                    }
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func restoreNotice(title: String, values: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.headline)
+            ForEach(values, id: \.self) { value in
+                Text("• \(value)").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func applyRestore() async {
+        let succeeded = await session.apply { archive, mode in
+            try await appState.helper.backupApply(archive, mode: mode)
+        }
+        guard succeeded, let result = session.result else {
+            appState.statusMessage = "Restore failed: \(session.errorMessage ?? "Unknown error")"
+            return
+        }
+        await appState.reloadAllDataAfterBackupRestore()
+        let count = result.applied.values.reduce(0, +)
+        appState.statusMessage = "Restore complete: \(count) portable records applied"
     }
 }
 

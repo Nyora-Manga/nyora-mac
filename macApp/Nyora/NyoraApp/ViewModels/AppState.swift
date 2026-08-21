@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import Combine
 import CoreImage.CIFilterBuiltins
+import UniformTypeIdentifiers
 
 /// Per-page translation snapshot consumed by the translation sheet.
 struct PageTranslation {
@@ -62,6 +63,92 @@ final class LibraryState: ObservableObject {
     @Published var categories: [HelperCategory] = []
     @Published var selectedCategoryId: Int64? = nil
     @Published var favouritesInCategory: [HelperManga] = []
+}
+
+enum NyoraBackupFileContract {
+    static let filenameExtension = "nyorabk"
+    static var contentType: UTType? { UTType(filenameExtension: filenameExtension) }
+}
+
+@MainActor
+final class NyoraBackupRestoreSession: ObservableObject {
+    typealias Planner = (Data, HelperRestoreMode) async throws -> HelperRestorePlan
+    typealias Applier = (Data, HelperRestoreMode) async throws -> HelperBackupImportResult
+
+    @Published private(set) var mode: HelperRestoreMode = .merge
+    @Published private(set) var bufferedArchive: Data?
+    @Published private(set) var plan: HelperRestorePlan?
+    @Published private(set) var result: HelperBackupImportResult?
+    @Published private(set) var errorMessage: String?
+    @Published private(set) var isWorking = false
+    @Published private(set) var replaceConfirmed = false
+
+    var canApply: Bool {
+        guard !isWorking, result == nil, plan?.mode == mode else { return false }
+        return mode == .merge || replaceConfirmed
+    }
+
+    func preview(_ archive: Data, using planner: Planner) async {
+        bufferedArchive = archive
+        mode = .merge
+        replaceConfirmed = false
+        result = nil
+        await replan(using: planner)
+    }
+
+    func selectMode(_ selectedMode: HelperRestoreMode, using planner: Planner) async {
+        guard bufferedArchive != nil else { return }
+        mode = selectedMode
+        replaceConfirmed = false
+        result = nil
+        await replan(using: planner)
+    }
+
+    func setReplaceConfirmed(_ confirmed: Bool) {
+        replaceConfirmed = mode == .replace && confirmed
+    }
+
+    func confirmReplace() {
+        setReplaceConfirmed(true)
+    }
+
+    func apply(using applier: Applier) async -> Bool {
+        guard canApply, let archive = bufferedArchive, let expectedPlan = plan else { return false }
+        isWorking = true
+        errorMessage = nil
+        result = nil
+        defer { isWorking = false }
+        do {
+            let applied = try await applier(archive, mode)
+            guard applied.ok,
+                  applied.plan.mode == mode,
+                  applied.plan.archiveId == expectedPlan.archiveId else {
+                throw HelperError(error: "Restore response did not match the preview")
+            }
+            result = applied
+            return true
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    private func replan(using planner: Planner) async {
+        guard let archive = bufferedArchive else { return }
+        plan = nil
+        errorMessage = nil
+        isWorking = true
+        defer { isWorking = false }
+        do {
+            let preview = try await planner(archive, mode)
+            guard preview.mode == mode else {
+                throw HelperError(error: "Restore plan mode did not match the request")
+            }
+            plan = preview
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
 }
 
 @MainActor
@@ -1738,42 +1825,12 @@ extension AppState {
         await refreshSources()
     }
 
-    // MARK: - Backup
-
-    func exportBackup() async {
-        do {
-            let data = try await helper.backupExport()
-            let panel = NSSavePanel()
-            panel.title = "Export Nyora library"
-            panel.nameFieldStringValue = "nyora-backup.json"
-            panel.allowedContentTypes = [.json]
-            if panel.runModal() == .OK, let url = panel.url {
-                try data.write(to: url)
-                statusMessage = "Backup saved to \(url.lastPathComponent)"
-            }
-        } catch {
-            statusMessage = "Export failed: \(error.localizedDescription)"
-        }
-    }
-
-    func importBackup() async -> Bool {
-        let panel = NSOpenPanel()
-        panel.title = "Import Nyora library"
-        panel.allowedContentTypes = [.json]
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return false }
-        do {
-            let data = try await Task.detached(priority: .userInitiated) { try Data(contentsOf: url) }.value
-            let result = try await helper.backupImport(data)
-            statusMessage = "Imported \(result.importedFavourites) favourites · \(result.importedHistory) history rows"
-            await reloadHistory()
-            await reloadFavourites()
-            await reloadBookmarks()
-            await reloadCategories()
-            return true
-        } catch {
-            statusMessage = "Import failed: \(error.localizedDescription)"
-            return false
-        }
+    func reloadAllDataAfterBackupRestore() async {
+        await reloadHistory()
+        await reloadFavourites()
+        await reloadBookmarks()
+        await reloadUpdates()
+        await reloadCategories()
+        await refreshSources()
     }
 }
