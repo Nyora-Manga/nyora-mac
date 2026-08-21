@@ -82,29 +82,52 @@ final class NyoraBackupRestoreSession: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var isWorking = false
     @Published private(set) var replaceConfirmed = false
+    @Published private(set) var requiresDataRefresh = false
+
+    private var operationGeneration: UInt64 = 0
+    private var activeApplyGeneration: UInt64?
 
     var canApply: Bool {
-        guard !isWorking, result == nil, plan?.mode == mode else { return false }
+        guard !isWorking,
+              !requiresDataRefresh,
+              result == nil,
+              plan?.mode == mode else { return false }
         return mode == .merge || replaceConfirmed
     }
 
     func preview(_ archive: Data, using planner: Planner) async {
+        // Applying may already have committed by the time its response arrives. Do not let a
+        // second import replace the bytes or invalidate the response checks while that is unknown.
+        guard activeApplyGeneration == nil else { return }
+        let generation = beginOperation()
         bufferedArchive = archive
         mode = .merge
         replaceConfirmed = false
         result = nil
-        await replan(using: planner)
+        await replan(
+            archive: archive,
+            requestedMode: .merge,
+            generation: generation,
+            using: planner
+        )
     }
 
     func selectMode(_ selectedMode: HelperRestoreMode, using planner: Planner) async {
-        guard bufferedArchive != nil else { return }
+        guard activeApplyGeneration == nil, let archive = bufferedArchive else { return }
+        let generation = beginOperation()
         mode = selectedMode
         replaceConfirmed = false
         result = nil
-        await replan(using: planner)
+        await replan(
+            archive: archive,
+            requestedMode: selectedMode,
+            generation: generation,
+            using: planner
+        )
     }
 
     func setReplaceConfirmed(_ confirmed: Bool) {
+        guard !isWorking else { return }
         replaceConfirmed = mode == .replace && confirmed
     }
 
@@ -114,38 +137,73 @@ final class NyoraBackupRestoreSession: ObservableObject {
 
     func apply(using applier: Applier) async -> Bool {
         guard canApply, let archive = bufferedArchive, let expectedPlan = plan else { return false }
+        let requestedMode = mode
+        let generation = beginOperation()
+        activeApplyGeneration = generation
         isWorking = true
         errorMessage = nil
         result = nil
-        defer { isWorking = false }
+        defer {
+            if generation == operationGeneration {
+                activeApplyGeneration = nil
+                isWorking = false
+            }
+        }
         do {
-            let applied = try await applier(archive, mode)
+            let applied = try await applier(archive, requestedMode)
+            guard generation == operationGeneration else { return false }
+            if applied.ok {
+                // The helper reports `ok` only after its database transaction commits. Refresh is
+                // therefore mandatory even when the rest of the response fails our safety checks.
+                requiresDataRefresh = true
+            }
             guard applied.ok,
-                  applied.plan.mode == mode,
+                  applied.plan.mode == requestedMode,
                   applied.plan.archiveId == expectedPlan.archiveId else {
+                if applied.ok { plan = nil }
                 throw HelperError(error: "Restore response did not match the preview")
             }
             result = applied
             return true
         } catch {
+            guard generation == operationGeneration else { return false }
             errorMessage = error.localizedDescription
             return false
         }
     }
 
-    private func replan(using planner: Planner) async {
-        guard let archive = bufferedArchive else { return }
+    func markDataRefreshed() {
+        requiresDataRefresh = false
+    }
+
+    private func beginOperation() -> UInt64 {
+        operationGeneration &+= 1
+        return operationGeneration
+    }
+
+    private func replan(
+        archive: Data,
+        requestedMode: HelperRestoreMode,
+        generation: UInt64,
+        using planner: Planner
+    ) async {
         plan = nil
         errorMessage = nil
         isWorking = true
-        defer { isWorking = false }
+        defer {
+            if generation == operationGeneration {
+                isWorking = false
+            }
+        }
         do {
-            let preview = try await planner(archive, mode)
-            guard preview.mode == mode else {
+            let preview = try await planner(archive, requestedMode)
+            guard generation == operationGeneration else { return }
+            guard preview.mode == requestedMode else {
                 throw HelperError(error: "Restore plan mode did not match the request")
             }
             plan = preview
         } catch {
+            guard generation == operationGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }

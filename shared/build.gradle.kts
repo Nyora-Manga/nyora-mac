@@ -99,13 +99,6 @@ kotlin {
                 implementation("org.json:json:20240303")
             }
         }
-        val jvmTest by getting {
-            dependencies {
-                implementation(kotlin("test"))
-                implementation("com.squareup.okhttp3:mockwebserver3:5.1.0")
-                implementation("com.squareup.okhttp3:okhttp-tls:5.1.0")
-            }
-        }
         if (isMacOS) {
             // The default hierarchy template (Kotlin 2.x) auto-creates macosMain as
             // an intermediate set between commonMain and macosArm64Main / macosX64Main.
@@ -150,13 +143,12 @@ tasks.register<JavaExec>("auditParsers") {
 }
 
 // `gradle :shared:helperJar` produces build/libs/nyora-helper.jar — a single-file
-// runnable JAR containing HelperMain plus GraalVM JS and all runtime deps.
+// runnable JAR containing HelperMain plus all runtime dependencies.
 // The SwiftUI app launches it via `java -jar`.
 //
 // META-INF/services/ files need merging (not exclusion) so service-loader
-// discovery still works after shading. Truffle's polyglot relies on this for
-// GraalJS language registration. We pre-merge them into build/merged-services
-// and exclude them from the dep zip-trees.
+// discovery still works after shading. We pre-merge them into build/merged-services
+// and exclude them from the dependency zip trees.
 
 val mergedServicesDir = layout.buildDirectory.dir("merged-services").map { it.asFile }
 

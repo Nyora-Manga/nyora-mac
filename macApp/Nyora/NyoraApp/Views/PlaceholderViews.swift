@@ -2432,6 +2432,7 @@ struct SettingsView: View {
     @State private var cacheUsageBytes: Int = 0
     @State private var dbSizeBytes: Int = 0
     @State private var isBackupPreviewPresented = false
+    @State private var isBackupFileOperationInProgress = false
 
     var body: some View {
         HSplitView {
@@ -2905,9 +2906,11 @@ struct SettingsView: View {
                 buttonRow("Create backup…", systemImage: "square.and.arrow.up") {
                     Task { @MainActor in await exportBackup() }
                 }
+                .disabled(isBackupActionInProgress)
                 buttonRow("Restore backup…", systemImage: "square.and.arrow.down") {
                     Task { @MainActor in await importBackup() }
                 }
+                .disabled(isBackupActionInProgress)
                 Text("Creates a portable .nyorabk archive for your library, history, categories, bookmarks, tracking, and portable preferences. Downloads, credentials, and device-only settings are not included.")
                     .font(.caption).foregroundStyle(.secondary)
                     .padding(.horizontal, 14).padding(.bottom, 10)
@@ -3052,8 +3055,18 @@ struct SettingsView: View {
         return appSupport.appendingPathComponent("Nyora/nyora.db").path
     }
 
+    private var isBackupActionInProgress: Bool {
+        isBackupFileOperationInProgress || backupSession.isWorking
+    }
+
     @MainActor
     private func exportBackup() async {
+        guard !isBackupActionInProgress else {
+            appState.statusMessage = "Another backup operation is already in progress"
+            return
+        }
+        isBackupFileOperationInProgress = true
+        defer { isBackupFileOperationInProgress = false }
         do {
             let data = try await appState.helper.backupExport()
             guard let contentType = NyoraBackupFileContract.contentType else {
@@ -3074,6 +3087,12 @@ struct SettingsView: View {
 
     @MainActor
     private func importBackup() async {
+        guard !isBackupActionInProgress else {
+            appState.statusMessage = "Another backup operation is already in progress"
+            return
+        }
+        isBackupFileOperationInProgress = true
+        defer { isBackupFileOperationInProgress = false }
         guard let contentType = NyoraBackupFileContract.contentType else {
             appState.statusMessage = "Restore failed: Nyora backup file type is unavailable"
             return
@@ -3463,11 +3482,14 @@ private struct BackupRestorePreviewView: View {
         let succeeded = await session.apply { archive, mode in
             try await appState.helper.backupApply(archive, mode: mode)
         }
+        if session.requiresDataRefresh {
+            await appState.reloadAllDataAfterBackupRestore()
+            session.markDataRefreshed()
+        }
         guard succeeded, let result = session.result else {
             appState.statusMessage = "Restore failed: \(session.errorMessage ?? "Unknown error")"
             return
         }
-        await appState.reloadAllDataAfterBackupRestore()
         let count = result.applied.values.reduce(0, +)
         appState.statusMessage = "Restore complete: \(count) portable records applied"
     }

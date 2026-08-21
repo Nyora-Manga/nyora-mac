@@ -2,6 +2,26 @@ import Foundation
 import Testing
 @testable import NyoraApp
 
+private actor BackupTestLatch {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func open() {
+        guard !isOpen else { return }
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+}
+
 struct NyoraBackupSessionTests {
     private enum TestFailure: Error {
         case rejected
@@ -102,7 +122,175 @@ struct NyoraBackupSessionTests {
 
         #expect(applied)
         #expect(session.result?.applied == ["manga": 3, "history": 1])
+        #expect(session.requiresDataRefresh)
         #expect(!session.canApply)
+
+        session.markDataRefreshed()
+        #expect(!session.requiresDataRefresh)
+        #expect(!session.canApply)
+    }
+
+    @Test @MainActor
+    func committedApplyWithMismatchedResponseStillRequiresDataRefresh() async {
+        let archive = Data([0x50, 0x4b, 0x03, 0x04, 0x07])
+        let session = NyoraBackupRestoreSession()
+        await session.preview(archive) { _, mode in
+            Self.plan(mode: mode, archiveId: "previewed")
+        }
+
+        let applied = await session.apply { _, mode in
+            HelperBackupImportResult(
+                ok: true,
+                plan: Self.plan(mode: mode, archiveId: "different-response"),
+                applied: ["manga": 1]
+            )
+        }
+
+        #expect(!applied)
+        #expect(session.result == nil)
+        #expect(session.errorMessage != nil)
+        #expect(session.requiresDataRefresh)
+
+        session.markDataRefreshed()
+        #expect(!session.requiresDataRefresh)
+        #expect(!session.canApply)
+    }
+
+    @Test @MainActor
+    func olderPreviewCannotOverwriteThePlanForNewerArchiveBytes() async {
+        let olderArchive = Data([0x50, 0x4b, 0x01])
+        let newerArchive = Data([0x50, 0x4b, 0x02])
+        let olderStarted = BackupTestLatch()
+        let releaseOlder = BackupTestLatch()
+        let session = NyoraBackupRestoreSession()
+
+        let olderPreview = Task { @MainActor in
+            await session.preview(olderArchive) { _, mode in
+                await olderStarted.open()
+                await releaseOlder.wait()
+                return Self.plan(mode: mode, archiveId: "older")
+            }
+        }
+        await olderStarted.wait()
+
+        await session.preview(newerArchive) { _, mode in
+            Self.plan(mode: mode, archiveId: "newer")
+        }
+        #expect(session.bufferedArchive == newerArchive)
+        #expect(session.plan?.archiveId == "newer")
+
+        await releaseOlder.open()
+        await olderPreview.value
+
+        #expect(session.bufferedArchive == newerArchive)
+        #expect(session.plan?.archiveId == "newer")
+        #expect(session.errorMessage == nil)
+        #expect(!session.isWorking)
+        #expect(session.canApply)
+    }
+
+    @Test @MainActor
+    func applyCannotStartWhilePreviewIsStillPlanning() async {
+        let archive = Data([0x50, 0x4b, 0x03])
+        let planningStarted = BackupTestLatch()
+        let releasePlanning = BackupTestLatch()
+        let session = NyoraBackupRestoreSession()
+        var applyWasCalled = false
+
+        let preview = Task { @MainActor in
+            await session.preview(archive) { _, mode in
+                await planningStarted.open()
+                await releasePlanning.wait()
+                return Self.plan(mode: mode)
+            }
+        }
+        await planningStarted.wait()
+
+        let applied = await session.apply { _, mode in
+            applyWasCalled = true
+            return HelperBackupImportResult(
+                ok: true,
+                plan: Self.plan(mode: mode),
+                applied: [:]
+            )
+        }
+
+        #expect(!applied)
+        #expect(!applyWasCalled)
+        #expect(session.isWorking)
+
+        await releasePlanning.open()
+        await preview.value
+        #expect(session.canApply)
+    }
+
+    @Test @MainActor
+    func newArchiveIsRejectedWhileApplyIsInFlight() async {
+        let applyingArchive = Data([0x50, 0x4b, 0x04])
+        let overlappingArchive = Data([0x50, 0x4b, 0x05])
+        let applyStarted = BackupTestLatch()
+        let releaseApply = BackupTestLatch()
+        let session = NyoraBackupRestoreSession()
+        await session.preview(applyingArchive) { _, mode in
+            Self.plan(mode: mode, archiveId: "applying")
+        }
+
+        let apply = Task { @MainActor in
+            await session.apply { _, mode in
+                await applyStarted.open()
+                await releaseApply.wait()
+                return HelperBackupImportResult(
+                    ok: true,
+                    plan: Self.plan(mode: mode, archiveId: "applying"),
+                    applied: ["manga": 1]
+                )
+            }
+        }
+        await applyStarted.wait()
+
+        await session.preview(overlappingArchive) { _, mode in
+            Self.plan(mode: mode, archiveId: "overlapping")
+        }
+
+        #expect(session.bufferedArchive == applyingArchive)
+        #expect(session.plan?.archiveId == "applying")
+
+        await releaseApply.open()
+        #expect(await apply.value)
+        #expect(session.bufferedArchive == applyingArchive)
+        #expect(session.result?.plan.archiveId == "applying")
+    }
+
+    @Test @MainActor
+    func staleModePlanCannotRestoreCanApplyAfterCurrentReplanFails() async {
+        let archive = Data([0x50, 0x4b, 0x06])
+        let stalePlanningStarted = BackupTestLatch()
+        let releaseStalePlanning = BackupTestLatch()
+        let session = NyoraBackupRestoreSession()
+        await session.preview(archive) { _, mode in Self.plan(mode: mode) }
+
+        let staleReplace = Task { @MainActor in
+            await session.selectMode(.replace) { _, _ in
+                await stalePlanningStarted.open()
+                await releaseStalePlanning.wait()
+                return Self.plan(mode: .merge, archiveId: "stale-replace-request")
+            }
+        }
+        await stalePlanningStarted.wait()
+
+        await session.selectMode(.merge) { _, _ in throw TestFailure.rejected }
+        #expect(session.mode == .merge)
+        #expect(session.plan == nil)
+        #expect(!session.canApply)
+
+        await releaseStalePlanning.open()
+        await staleReplace.value
+
+        #expect(session.mode == .merge)
+        #expect(session.plan == nil)
+        #expect(!session.canApply)
+        #expect(session.errorMessage != nil)
+        #expect(!session.isWorking)
     }
 
     @Test
@@ -114,10 +302,13 @@ struct NyoraBackupSessionTests {
         #expect(!type.conforms(to: .json))
     }
 
-    private static func plan(mode: HelperRestoreMode) -> HelperRestorePlan {
+    private static func plan(
+        mode: HelperRestoreMode,
+        archiveId: String = "11111111-2222-3333-4444-555555555555"
+    ) -> HelperRestorePlan {
         HelperRestorePlan(
             mode: mode,
-            archiveId: "11111111-2222-3333-4444-555555555555",
+            archiveId: archiveId,
             createdAt: "2026-08-21T10:20:30.000Z",
             platform: "linux",
             sections: [
