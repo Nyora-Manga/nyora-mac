@@ -58,6 +58,40 @@ struct NyoraSyncOkResponse: Decodable, Sendable {
     let ok: Bool
 }
 
+/// Builds reader image URLs without feeding the helper's own `/image` URL back
+/// through the proxy. `/manga/pages` may return either a raw CDN URL (older
+/// helpers) or an already-proxied loopback URL (current helpers), so this must
+/// stay idempotent while both response shapes exist in users' caches.
+enum ImageProxyURLBuilder {
+    static func url(baseURL: URL, for page: HelperImagePage) -> URL? {
+        if let pageURL = URL(string: page.url), isHelperImageProxy(pageURL, baseURL: baseURL) {
+            return pageURL
+        }
+
+        var components = URLComponents(
+            url: baseURL.appendingPathComponent("image"),
+            resolvingAgainstBaseURL: false
+        )
+        var items = [URLQueryItem(name: "u", value: page.url)]
+        for (key, value) in page.headers {
+            items.append(URLQueryItem(name: "h", value: "\(key):\(value)"))
+        }
+        components?.queryItems = items
+        return components?.url
+    }
+
+    static func isHelperImageProxy(_ pageURL: URL, baseURL: URL) -> Bool {
+        guard let page = URLComponents(url: pageURL, resolvingAgainstBaseURL: false),
+              let base = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        else { return false }
+
+        return page.scheme?.lowercased() == base.scheme?.lowercased()
+            && page.host?.lowercased() == base.host?.lowercased()
+            && page.port == base.port
+            && page.path == "/image"
+    }
+}
+
 actor NyoraHelperBridge {
     struct HelperState {
         var status: HelperStatus
@@ -121,6 +155,11 @@ actor NyoraHelperBridge {
     func refreshSources() async throws -> [SourceSummary] {
         let response: HelperSourcesResponse = try await post("/sources/refresh")
         return response.sources.map(SourceSummary.init)
+    }
+
+    func replaceCatalogue(url: String) async throws -> [HelperSource] {
+        let response: HelperSourcesResponse = try await post("/sources/catalogue", body: ["url": url])
+        return response.sources
     }
 
     func install(sourceId: String) async throws -> SourceSummary {
@@ -320,13 +359,35 @@ actor NyoraHelperBridge {
 
     func imageProxyURL(for page: HelperImagePage) -> URL? {
         guard let base = baseUrl else { return nil }
-        var components = URLComponents(url: base.appendingPathComponent("image"), resolvingAgainstBaseURL: false)
-        var items = [URLQueryItem(name: "u", value: page.url)]
-        for (k, v) in page.headers {
-            items.append(URLQueryItem(name: "h", value: "\(k):\(v)"))
-        }
-        components?.queryItems = items
-        return components?.url
+        return ImageProxyURLBuilder.url(baseURL: base, for: page)
+    }
+
+    /// Loads page bytes from the helper image proxy. If the helper reports a
+    /// Cloudflare challenge, solve it in the Mac WebView, register the cookie
+    /// with the helper, then retry the same image exactly once.
+    func imageData(from url: URL) async throws -> Data {
+        guard let base = baseUrl else { throw HelperError(error: "Helper not connected") }
+        let loader = HelperImageDataLoader(
+            helperBaseURL: base,
+            // Keep the shared session here: reader prefetch deliberately warms
+            // URLCache.shared for these exact proxy URLs.
+            fetch: { url in
+                let (data, response) = try await URLSession.shared.data(from: url)
+                guard let http = response as? HTTPURLResponse else {
+                    throw HelperError(error: "Non-HTTP image response")
+                }
+                return HelperImageHTTPResponse(data: data, statusCode: http.statusCode)
+            },
+            solve: { host in
+                MacCloudflareSolver.diag("image: CF challenge detected host=\(host) → calling solve()")
+                return await MacCloudflareSolver.shared.solve(host: host)
+            },
+            postClearance: { [self] host, cookieHeader in
+                MacCloudflareSolver.diag("image: posting clearance host=\(host) before one retry")
+                await postCloudflareClearance(host: host, cookieHeader: cookieHeader)
+            }
+        )
+        return try await loader.data(from: url)
     }
 
     // MARK: Per-manga prefs
@@ -755,22 +816,55 @@ actor NyoraHelperBridge {
         return try await call(path: path, method: "POST")
     }
 
+    private func post<T: Decodable>(_ path: String, body: [String: String]) async throws -> T {
+        let data = try JSONEncoder().encode(body)
+        return try await call(path: path, method: "POST", body: data)
+    }
+
+    /// A privacy-safe operation label for diagnostics. Helper request queries can contain
+    /// search terms, manga/chapter URLs, account fields, and local paths, so diagnostics keep
+    /// only the HTTP method and the first two static route components.
+    nonisolated static func requestDiagnosticLabel(method: String, path: String) -> String {
+        let routeComponents = path
+            .split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0]
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .prefix(2)
+        let route = routeComponents.isEmpty ? "/" : "/" + routeComponents.joined(separator: "/")
+        return "\(method.uppercased()) \(route)"
+    }
+
+    /// Builds a helper URL without allowing an embedded query to become part of the
+    /// percent-encoded route. Callers pass routes and already-escaped queries together
+    /// (for example `/sources/install?id=data%3Afoo`), so split them before appending.
+    nonisolated static func requestURL(baseURL: URL, path: String) -> URL? {
+        let routeAndQuery = path.split(
+            separator: "?",
+            maxSplits: 1,
+            omittingEmptySubsequences: false
+        )
+        let route = routeAndQuery[0].drop(while: { $0 == "/" })
+        let routeURL = baseURL.appendingPathComponent(String(route))
+        guard routeAndQuery.count == 2 else { return routeURL }
+
+        var components = URLComponents(url: routeURL, resolvingAgainstBaseURL: false)
+        components?.percentEncodedQuery = String(routeAndQuery[1])
+        return components?.url
+    }
+
     private func call<T: Decodable>(path: String, method: String, timeout: TimeInterval? = nil,
-                                    triedCloudflare: Bool = false) async throws -> T {
+                                    body: Data? = nil, triedCloudflare: Bool = false) async throws -> T {
         guard let base = baseUrl else { throw HelperError(error: "Helper not connected") }
-        let url = base.appendingPathComponent(String(path.drop(while: { $0 == "/" })))
-        let withQuery: URL
-        if let qIdx = path.firstIndex(of: "?") {
-            let qs = path[path.index(after: qIdx)...]
-            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            comps?.percentEncodedQuery = String(qs)
-            withQuery = comps?.url ?? url
-        } else {
-            withQuery = url
+        let requestLabel = Self.requestDiagnosticLabel(method: method, path: path)
+        guard let url = Self.requestURL(baseURL: base, path: path) else {
+            throw HelperError(error: "Invalid helper URL for \(requestLabel)")
         }
-        var request = URLRequest(url: withQuery)
+        var request = URLRequest(url: url)
         request.httpMethod = method
         if let timeout { request.timeoutInterval = timeout }
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+        }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw HelperError(error: "Non-HTTP response")
@@ -780,15 +874,15 @@ actor NyoraHelperBridge {
                 // Cloudflare JS challenge → solve in a WebView, push the clearance to
                 // the helper's cookie jar, and retry the request once.
                 if let host = helperErr.cloudflareHost, !triedCloudflare {
-                    MacCloudflareSolver.diag("bridge: CF challenge detected host=\(host) path=\(path) → calling solve()")
+                    MacCloudflareSolver.diag("bridge: CF challenge detected host=\(host) request=\(requestLabel) → calling solve()")
                     if let cookieHeader = await MacCloudflareSolver.shared.solve(host: host) {
-                        MacCloudflareSolver.diag("bridge: solve() returned clearance, posting + retrying \(path)")
+                        MacCloudflareSolver.diag("bridge: solve() returned clearance, posting + retrying \(requestLabel)")
                         await postCloudflareClearance(host: host, cookieHeader: cookieHeader)
-                        return try await call(path: path, method: method, timeout: timeout, triedCloudflare: true)
+                        return try await call(path: path, method: method, timeout: timeout, body: body, triedCloudflare: true)
                     }
                     MacCloudflareSolver.diag("bridge: solve() returned NIL for host=\(host) → surfacing error")
                 } else if triedCloudflare, helperErr.cloudflareHost != nil {
-                    MacCloudflareSolver.diag("bridge: still challenged AFTER solve+retry path=\(path) → clearance rejected")
+                    MacCloudflareSolver.diag("bridge: still challenged AFTER solve+retry request=\(requestLabel) → clearance rejected")
                 }
                 throw helperErr
             }
@@ -800,9 +894,8 @@ actor NyoraHelperBridge {
             if let helperErr = try? JSONDecoder().decode(HelperError.self, from: data) {
                 throw helperErr
             }
-            let rawBody = String(decoding: data.prefix(2000), as: UTF8.self)
-            print("[NyoraHelperBridge] Decode failed for \(method) \(path): \(error.localizedDescription). Body: \(rawBody)")
-            throw HelperError(error: "Content unavailable for \(method) \(path). Please try again later.")
+            print("[NyoraHelperBridge] Decode failed for \(requestLabel): \(error.localizedDescription)")
+            throw HelperError(error: "Content unavailable for \(requestLabel). Please try again later.")
         }
     }
 
@@ -872,9 +965,12 @@ actor NyoraHelperBridge {
     }
 }
 
-private extension String {
+extension String {
     var urlEscaped: String {
-        addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? self
+        let unreserved = CharacterSet(
+            charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+        )
+        return addingPercentEncoding(withAllowedCharacters: unreserved) ?? self
     }
 }
 

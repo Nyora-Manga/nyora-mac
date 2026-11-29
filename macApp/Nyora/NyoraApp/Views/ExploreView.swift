@@ -1340,6 +1340,17 @@ private struct ChapterRow: View {
 
 // MARK: - MangaDetailView
 
+enum MangaDetailLayout {
+    /// Keep the artwork prominent without letting it push the title, library
+    /// action, tags, and summary below the visible metadata rail.
+    static func wideCoverWidth(
+        availableWidth: CGFloat,
+        availableHeight: CGFloat
+    ) -> CGFloat {
+        min(availableWidth, 180, availableHeight * 0.4 * (2.0 / 3.0))
+    }
+}
+
 @MainActor
 private struct MangaDetailView: View {
     let details: HelperDetailsResponse
@@ -1410,7 +1421,7 @@ private struct MangaDetailView: View {
                 // Wide: proper two-column overview — cover/info on the left, the
                 // chapter overview filling the rest (like the web detail page).
                 HStack(alignment: .top, spacing: 0) {
-                    ScrollView { infoColumn.padding(20) }
+                    ScrollView { infoColumn(availableHeight: geo.size.height).padding(20) }
                         .frame(width: 340)
                     Divider()
                     ScrollView { chaptersSection.padding(20) }
@@ -1435,16 +1446,20 @@ private struct MangaDetailView: View {
     /// Vertical hero for the wide layout: big cover, then title / meta / library
     /// button / tags / description in one scrolling column.
     @ViewBuilder
-    private var infoColumn: some View {
+    private func infoColumn(availableHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             cover
                 .aspectRatio(2.0 / 3.0, contentMode: .fit)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: MangaDetailLayout.wideCoverWidth(
+                    availableWidth: 300,
+                    availableHeight: availableHeight
+                ))
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
                 )
+                .frame(maxWidth: .infinity, alignment: .leading)
 
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(details.manga.title).font(.title3.bold()).lineLimit(4)

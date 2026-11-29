@@ -115,7 +115,10 @@ struct PagedReaderV2: View {
         .focused($focused)
         .focusEffectDisabled()
         .onAppear {
-            focused = true
+            // Grab focus on the next turn: a focus change re-vends the toolbar and
+            // re-lays the window out, and doing that inside the reader's own
+            // appearance cycle pushes AppKit's per-cycle update-constraints budget.
+            DispatchQueue.main.async { focused = true }
             // Warm the next few pages on open so the first turns are instant.
             Task.detached(priority: .background) { [appState, idx = appState.readerPageIndex] in
                 await appState.prefetchReaderPages(around: idx)
@@ -306,6 +309,7 @@ private struct PageImageWithOverlay: View {
         AdjustedImageView(
             url: url,
             paintedImage: paintedImage,
+            helper: appState.helper,
             adjustments: appState.effectiveColorAdjustments,
             containerSize: containerSize,
             zoomMode: appState.readerPrefs.zoomMode
@@ -453,12 +457,17 @@ struct WebtoonReaderV2: View {
     @State private var advancedToNext = false
     // Auto-scroll (continuous, web-style)
     @State private var scrollPosition = ScrollPosition(edge: .top)
-    @State private var scrollY: CGFloat = 0
-    @State private var maxScrollY: CGFloat = 0
+    /// Scroll offset + travel, tracked via onScrollGeometryChange. Kept OUTSIDE
+    /// SwiftUI state on purpose: the geometry changes every time a page image
+    /// lands (content height), and writing @State from that callback re-rendered
+    /// the strip inside the same layout cycle — one more link in the chain that
+    /// trips AppKit's display-cycle limit. Only the auto-scroll loop reads it.
+    @State private var scrollGeo = ScrollGeoBox()
     @State private var autoTask: Task<Void, Never>? = nil
 
     /// Snapshot of scroll offset + travel, tracked via onScrollGeometryChange.
     private struct AutoGeo: Equatable { var y: CGFloat; var maxY: CGFloat }
+    @MainActor final class ScrollGeoBox { var y: CGFloat = 0; var maxY: CGFloat = 0 }
 
     var body: some View {
         GeometryReader { geo in
@@ -476,7 +485,13 @@ struct WebtoonReaderV2: View {
                                 )
                                 .id(idx)
                                 .onAppear {
-                                    if idx != visiblePage {
+                                    // Row appearance happens INSIDE the layout pass.
+                                    // Publishing the page index from here fans out to
+                                    // the chrome/scrub bar/sidebar in the same display
+                                    // cycle; defer one turn so it lands in its own.
+                                    guard idx != visiblePage else { return }
+                                    DispatchQueue.main.async {
+                                        guard idx != visiblePage else { return }
                                         visiblePage = idx
                                         appState.readerPageIndex = idx
                                         debouncePersist()
@@ -515,8 +530,8 @@ struct WebtoonReaderV2: View {
                         AutoGeo(y: geo.contentOffset.y,
                                 maxY: max(0, geo.contentSize.height - geo.containerSize.height))
                     } action: { _, g in
-                        scrollY = g.y
-                        maxScrollY = g.maxY
+                        scrollGeo.y = g.y
+                        scrollGeo.maxY = g.maxY
                     }
                     // Fresh scroll view per chapter — otherwise the old scroll offset
                     // carries over and the page onAppear snaps you to the middle.
@@ -549,7 +564,10 @@ struct WebtoonReaderV2: View {
         .focusable()
         .focused($focused)
         .focusEffectDisabled()
-        .onAppear { focused = true; if appState.autoScrollOn { startAutoScroll() } }
+        .onAppear {
+            DispatchQueue.main.async { focused = true }   // see PagedReaderV2.onAppear
+            if appState.autoScrollOn { startAutoScroll() }
+        }
         .onDisappear { stopAutoScroll() }
         // New chapter loaded — re-arm the end-of-chapter auto-continue and, if
         // auto-scroll is still on, restart the loop from the top of the new chapter.
@@ -588,7 +606,7 @@ struct WebtoonReaderV2: View {
     private func startAutoScroll() {
         autoTask?.cancel()
         autoTask = Task {
-            var y = scrollY
+            var y = scrollGeo.y
             while !Task.isCancelled && appState.autoScrollOn {
                 let step = appState.autoScrollPxPerSec / 60.0
                 y += step
@@ -596,6 +614,7 @@ struct WebtoonReaderV2: View {
                 // End only when we're truly at the bottom AND the last page is the
                 // visible one — guards against lazy rows briefly underreporting the
                 // content height (which would otherwise skip a chapter).
+                let maxScrollY = scrollGeo.maxY
                 let atBottom = maxScrollY > 0 && y >= maxScrollY - 1
                 let onLastPage = visiblePage >= chapter.pages.count - 1
                 if atBottom && onLastPage {
@@ -678,6 +697,7 @@ private struct WebtoonPageV2: View {
             AdjustedImageView(
                 url: url,
                 paintedImage: paintedImage,
+                helper: appState.helper,
                 adjustments: appState.effectiveColorAdjustments,
                 containerSize: CGSize(width: effectiveWidth, height: displayHeight),
                 zoomMode: "fit_width",
@@ -744,11 +764,22 @@ struct ReaderScrubBar: View {
     var rtl: Bool = false
 
     @State private var scrubbing = false
-    @State private var preview = 0            // numeric label + drag-end commit (instant)
-    @State private var previewImageIndex = 0  // debounced — drives the thumbnail load
+    @State private var preview: Int            // numeric label + drag-end commit (instant)
+    @State private var previewImageIndex: Int  // debounced — drives the thumbnail load
     @State private var thumb: NSImage?
     @State private var thumbTask: Task<Void, Never>?
     @State private var debounceTask: Task<Void, Never>?
+
+    init(urls: [String], page: Binding<Int>, rtl: Bool = false) {
+        self.urls = urls
+        self._page = page
+        self.rtl = rtl
+        // Seed from the binding instead of writing @State in onAppear — that write
+        // re-rendered the bar (and the toolbar bridge) inside the cycle that
+        // showed it, which counts against AppKit's per-cycle layout budget.
+        self._preview = State(initialValue: page.wrappedValue)
+        self._previewImageIndex = State(initialValue: page.wrappedValue)
+    }
 
     /// Tiny downsampled thumbnails, cached so re-scrubbing the same pages is free.
     nonisolated(unsafe) private static let thumbCache = NSCache<NSString, NSImage>()
@@ -788,9 +819,10 @@ struct ReaderScrubBar: View {
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(.white.opacity(0.10)))
         .shadow(color: .black.opacity(0.45), radius: 18, y: 6)
-        .onChange(of: page) { _, p in if !scrubbing { preview = p } }
-        .onChange(of: previewImageIndex) { _, i in loadThumb(index: i) }
-        .onAppear { preview = page; previewImageIndex = page }
+        .onChange(of: page) { _, p in if !scrubbing, preview != p { preview = p } }
+        // The thumbnail is only shown while scrubbing — don't fetch (or clear
+        // state) for page changes that come from reading.
+        .onChange(of: previewImageIndex) { _, i in if scrubbing { loadThumb(index: i) } }
         .onDisappear { thumbTask?.cancel(); debounceTask?.cancel() }
         .animation(.easeOut(duration: 0.18), value: scrubbing)
     }

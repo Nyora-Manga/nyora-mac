@@ -7,9 +7,26 @@ plugins {
     id("app.cash.sqldelight") version "2.1.0"
 }
 
-// Engine source lives in the nyora-shared submodule — one source of truth across
-// the mac/linux/windows desktop apps. This module compiles it via srcDirs.
-val sharedSrc = "${rootProject.projectDir}/nyora-shared/src"
+// The macOS helper compiles the data-driven shared engine directly, keeping the
+// catalogue and generic source runtime pinned together in this checkout.
+val dataDrivenRoot = rootProject.projectDir.resolve("../nyora-shared-datadriven")
+val sharedSrc = dataDrivenRoot.resolve("src").path
+
+// Ship the pinned catalogue with the helper so the app works without fetching a
+// source list on first launch.
+val dataDrivenResDir = layout.buildDirectory.dir("generated/datadriven-res")
+
+val bundleDataDrivenCatalogue = tasks.register<Copy>("bundleDataDrivenCatalogue") {
+    from(
+        dataDrivenRoot.resolve("data/catalogue.json"),
+        dataDrivenRoot.resolve("data/blocked-sources.json"),
+    )
+    into(dataDrivenResDir.map { it.dir("nyora") })
+}
+
+tasks.matching { it.name == "jvmProcessResources" }.configureEach {
+    dependsOn(bundleDataDrivenCatalogue)
+}
 
 sqldelight {
     databases {
@@ -56,8 +73,12 @@ kotlin {
             }
         }
         val jvmMain by getting {
-            kotlin.srcDirs("$sharedSrc/jvmMain/kotlin")
-            resources.srcDirs("$sharedSrc/jvmMain/resources")
+            kotlin.srcDirs(
+                "$sharedSrc/jvmMain/kotlin",
+                dataDrivenRoot.resolve("data/engine"),
+                dataDrivenRoot.resolve("data/src/main/kotlin"),
+            )
+            resources.srcDirs("$sharedSrc/jvmMain/resources", dataDrivenResDir)
             dependencies {
                 implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.10.2")
                 // GraalVM dropped — JS evaluation stubbed in KotatsuLoaderContext to keep
@@ -81,6 +102,8 @@ kotlin {
         if (isMacOS) {
             // The default hierarchy template (Kotlin 2.x) auto-creates macosMain as
             // an intermediate set between commonMain and macosArm64Main / macosX64Main.
+            getByName("macosArm64Main").kotlin.srcDir("$sharedSrc/macosMain/kotlin")
+            getByName("macosX64Main").kotlin.srcDir("$sharedSrc/macosMain/kotlin")
             // SQLDelight's native-driver gets attached to each leaf target so we
             // don't need to look up the intermediate set name.
             val nativeDriver = "app.cash.sqldelight:native-driver:2.1.0"

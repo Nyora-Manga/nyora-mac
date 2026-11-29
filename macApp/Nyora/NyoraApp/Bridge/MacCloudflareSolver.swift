@@ -2,6 +2,96 @@ import Foundation
 import WebKit
 import AppKit
 
+private func normalizedCloudflareHost(_ host: String) -> String {
+    host.trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+        .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+}
+
+/// Owns one long-lived browser session per Cloudflare host. A host's solved page must
+/// stay alive because relay fetches need that exact WebKit session and origin later.
+@MainActor
+final class CloudflareHostSessionStore<Session: AnyObject> {
+    private var sessions: [String: Session] = [:]
+    private let createSession: @MainActor (String) -> Session
+
+    init(createSession: @escaping @MainActor (String) -> Session) {
+        self.createSession = createSession
+    }
+
+    func session(for host: String) -> Session {
+        let key = normalizedCloudflareHost(host)
+        if let existing = sessions[key] { return existing }
+        let created = createSession(key)
+        sessions[key] = created
+        return created
+    }
+
+    func existingSession(for host: String) -> Session? {
+        sessions[normalizedCloudflareHost(host)]
+    }
+}
+
+/// Coalesces solves for one host and serializes the UI/browser solve operation globally.
+/// WebKit remains responsive while queued callers await the preceding task.
+@MainActor
+final class CloudflareSolveCoordinator {
+    private struct PendingSolve {
+        let id: UUID
+        let task: Task<String?, Never>
+    }
+
+    private struct QueueTail {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
+
+    private var pendingByHost: [String: PendingSolve] = [:]
+    private var queueTail: QueueTail?
+
+    func run(
+        host: String,
+        operation: @escaping @MainActor () async -> String?
+    ) async -> String? {
+        let key = normalizedCloudflareHost(host)
+        if let pending = pendingByHost[key] {
+            return await pending.task.value
+        }
+
+        let id = UUID()
+        let predecessor = queueTail?.task
+        let task = Task { @MainActor in
+            _ = await predecessor?.value
+            return await operation()
+        }
+        pendingByHost[key] = PendingSolve(id: id, task: task)
+        let tailTask = Task { @MainActor in
+            _ = await task.value
+        }
+        queueTail = QueueTail(id: id, task: tailTask)
+
+        let result = await task.value
+        if pendingByHost[key]?.id == id {
+            pendingByHost.removeValue(forKey: key)
+        }
+        if queueTail?.id == id {
+            queueTail = nil
+        }
+        return result
+    }
+}
+
+@MainActor
+private final class MacCloudflareHostSession {
+    let webView: WKWebView
+    let hiddenWindow: NSWindow
+
+    init(webView: WKWebView, hiddenWindow: NSWindow) {
+        self.webView = webView
+        self.hiddenWindow = hiddenWindow
+    }
+}
+
 /// Solves Cloudflare challenges for the headless JVM helper.
 ///
 /// The helper fetches sites with plain OkHttp and can't run challenge JS, so a
@@ -35,17 +125,15 @@ final class MacCloudflareSolver: NSObject, NSWindowDelegate {
     private static let userAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15"
 
-    private var webView: WKWebView?
-    private var hiddenWindow: NSWindow?
+    private lazy var hostSessions = CloudflareHostSessionStore<MacCloudflareHostSession> { host in
+        Self.makeHostSession(host: host)
+    }
+    private let solveCoordinator = CloudflareSolveCoordinator()
     private var interactiveWindow: NSWindow?
-    private var pending: [String: Task<String?, Never>] = [:]
-    private var userCancelled = false
+    private weak var interactiveSession: MacCloudflareHostSession?
 
-    /// How long to wait for a hands-free clear before showing the window to the user.
-    private let passiveTimeout: TimeInterval = 8
     /// How long to give the user to complete an interactive challenge.
     private let interactiveTimeout: TimeInterval = 180
-    private let pollInterval: UInt64 = 500_000_000  // 0.5s
 
     /// Loads `https://host/` in a WebView and returns a `name=value; …` cookie header
     /// once `cf_clearance` is present. Auto-solves passive challenges silently; for
@@ -57,41 +145,34 @@ final class MacCloudflareSolver: NSObject, NSWindowDelegate {
     /// "Browse failed" toast while a solve was still running. Now they all await the one
     /// solve and share its clearance.
     func solve(host: String) async -> String? {
-        if let existing = pending[host] {
-            return await existing.value
+        let normalizedHost = normalizedCloudflareHost(host)
+        guard !normalizedHost.isEmpty else { return nil }
+        return await solveCoordinator.run(host: normalizedHost) { [weak self] in
+            await self?.performSolve(host: normalizedHost)
         }
-        let task = Task<String?, Never> { [weak self] in
-            await self?.performSolve(host: host) ?? nil
-        }
-        pending[host] = task
-        let result = await task.value
-        pending[host] = nil
-        return result
     }
 
     private func performSolve(host: String) async -> String? {
         Self.diag("performSolve start host=\(host)")
         guard let url = URL(string: "https://\(host)/") else { Self.diag("bad url \(host)"); return nil }
-        userCancelled = false
-        defer { dismissInteractiveWindow() }
+        let session = hostSessions.session(for: host)
+        defer { dismissInteractiveWindow(session: session) }
 
-        let wv = ensureWebView()
+        let wv = session.webView
         wv.customUserAgent = Self.userAgent
-        // Clear any existing clearance/challenge cookies for this host FIRST. The data
-        // store is persistent, so without this the passive poll instantly finds a stale
-        // cf_clearance from a previous solve (possibly expired) and returns it without ever
-        // re-running the challenge — which is then rejected on retry. Forcing a clean slate
-        // makes the WebView actually solve fresh.
-        await clearChallengeCookies(for: host)
+        // Clear this host's isolated session FIRST. Without this, a repeat solve could find
+        // its own stale clearance and return it without re-running the challenge. Other
+        // hosts use different nonpersistent stores and remain untouched.
+        await clearChallengeData(in: session)
         wv.load(URLRequest(url: url))
-        Self.diag("cleared cookies + loaded \(url), starting passive poll")
+        Self.diag("cleared host session + loaded host=\(host), starting passive poll")
 
         // Phase 1 — detect INSTANTLY whether this needs a human, android-style. A CF
         // challenge page is titled "Just a moment…"; the moment we see that title we stop
         // waiting and show the window (no fixed 8s stall). A simple JS challenge instead
         // navigates to the real page — its title changes and cf_clearance appears — so we
         // return silently without ever showing a window.
-        if let header = await waitForAutoSolveOrChallenge(host: host) {
+        if let header = await waitForAutoSolveOrChallenge(host: host, session: session) {
             Self.diag("AUTO-solved host=\(host) ua=\(Self.userAgent)")
             return header
         }
@@ -102,33 +183,49 @@ final class MacCloudflareSolver: NSObject, NSWindowDelegate {
         // cf_clearance mid-verification; auto-closing on the first cookie captured that
         // half-baked clearance (which Cloudflare then rejected). Letting the user finish the
         // whole challenge and close the window themselves means we capture the FINAL cookies.
-        presentInteractiveWindow(host: host, webView: wv)
+        presentInteractiveWindow(host: host, session: session)
         Self.diag("interactive window presented=\(interactiveWindow != nil) host=\(host) — waiting for manual close")
         await waitForWindowClose(timeout: interactiveTimeout)
-        let header = await clearanceHeader(for: host)
-        Self.diag("solve after close host=\(host) result=\(header != nil ? "clearance" : "nil")")
-        if let header { Self.diag("FULLCOOKIE \(host) :: \(header)") }
+        let header = await clearanceHeader(for: host, session: session)
+        Self.diag(Self.solveResultDiagnostic(host: host, clearanceHeader: header))
         return header
     }
 
+    /// Keep diagnostics useful without ever placing Cloudflare or site-session
+    /// cookie values in the predictable on-disk log.
+    nonisolated static func solveResultDiagnostic(host: String, clearanceHeader: String?) -> String {
+        "solve after close host=\(host) result=\(clearanceHeader != nil ? "clearance" : "nil")"
+    }
+
+    nonisolated static func relayFailureDiagnostic(host: String, error: Error) -> String {
+        let nsError = error as NSError
+        return "relay fetch JS error host=\(host) domain=\(nsError.domain) code=\(nsError.code)"
+    }
+
     private var closeContinuation: CheckedContinuation<Void, Never>?
+    private var closeWaitID: UUID?
 
     /// Suspends until the user closes the interactive window (windowWillClose) or the safety
     /// timeout elapses. This is what makes cookie capture happen on manual close, not on the
     /// first interim clearance.
     private func waitForWindowClose(timeout: TimeInterval) async {
+        let waitID = UUID()
+        closeWaitID = waitID
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             closeContinuation = cont
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                self.resumeClose()
+                self.resumeClose(waitID: waitID)
             }
         }
     }
 
-    private func resumeClose() {
-        closeContinuation?.resume()
+    private func resumeClose(waitID: UUID? = nil) {
+        if let waitID, closeWaitID != waitID { return }
+        closeWaitID = nil
+        let continuation = closeContinuation
         closeContinuation = nil
+        continuation?.resume()
     }
 
     /// Append-only diagnostic log so the CF solve flow can be observed in a packaged
@@ -150,43 +247,31 @@ final class MacCloudflareSolver: NSObject, NSWindowDelegate {
     /// - returns nil the moment the CF challenge page ("Just a moment…"/Turnstile) is up, so
     ///   the caller shows the interactive window immediately instead of stalling.
     /// A short cap bounds the wait if the page is slow to render either outcome.
-    private func waitForAutoSolveOrChallenge(host: String) async -> String? {
+    private func waitForAutoSolveOrChallenge(
+        host: String,
+        session: MacCloudflareHostSession
+    ) async -> String? {
         let deadline = Date().addingTimeInterval(6)
         while Date() < deadline {
             try? await Task.sleep(nanoseconds: 200_000_000) // 0.2s
-            let title = (webView?.title ?? "").lowercased()
+            let title = (session.webView.title ?? "").lowercased()
             // Challenge page detected → needs interaction, show the window now.
             if title.contains("just a moment") || title.contains("attention required") ||
                 title.contains("verifying") || title.contains("verify you are human") {
                 return nil
             }
             // Real page title present AND clearance set → auto-solved silently.
-            if !title.isEmpty, let header = await clearanceHeader(for: host) {
+            if !title.isEmpty, let header = await clearanceHeader(for: host, session: session) {
                 return header
             }
         }
         return nil
     }
 
-    /// Polls the cookie store until `cf_clearance` appears, the user cancels, or the
-    /// timeout elapses.
-    private func poll(host: String, timeout: TimeInterval) async -> String? {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if userCancelled { return nil }
-            try? await Task.sleep(nanoseconds: pollInterval)
-            if let header = await clearanceHeader(for: host) { return header }
-        }
-        return nil
-    }
-
-    private func ensureWebView() -> WKWebView {
-        if let wv = webView { return wv }
+    private static func makeHostSession(host _: String) -> MacCloudflareHostSession {
         let cfg = WKWebViewConfiguration()
-        // Ephemeral (in-memory) store: the persistent default store survived across solves
-        // AND app restarts, so it kept handing back a long-expired cf_clearance instead of
-        // ever re-solving. Ephemeral starts clean each launch; combined with the pre-solve
-        // data nuke below, every solve runs the challenge fresh.
+        // Every host gets its own ephemeral store. Sessions survive for this app launch,
+        // but no host can erase another host's cookies or HTTP cache during a repeat solve.
         cfg.websiteDataStore = .nonPersistent()
         let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 600), configuration: cfg)
         wv.customUserAgent = Self.userAgent
@@ -196,15 +281,14 @@ final class MacCloudflareSolver: NSObject, NSWindowDelegate {
                            styleMask: [.borderless], backing: .buffered, defer: false)
         win.contentView = wv
         win.orderOut(nil)
-        hiddenWindow = win
-        webView = wv
-        return wv
+        return MacCloudflareHostSession(webView: wv, hiddenWindow: win)
     }
 
     /// Reparents the live WebView into a visible, focused window with a short
     /// instruction banner so the user can complete the challenge.
-    private func presentInteractiveWindow(host: String, webView wv: WKWebView) {
+    private func presentInteractiveWindow(host: String, session: MacCloudflareHostSession) {
         guard interactiveWindow == nil else { return }
+        let wv = session.webView
 
         let width: CGFloat = 480, height: CGFloat = 640, bannerH: CGFloat = 44
         let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
@@ -238,35 +322,39 @@ final class MacCloudflareSolver: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
         interactiveWindow = win
+        interactiveSession = session
     }
 
-    /// Tears down the interactive window and parks the WebView back off-screen so the
-    /// next solve can reuse it (and its persistent cookie store).
-    private func dismissInteractiveWindow() {
+    /// Tears down the interactive window and parks this host's WebView back off-screen.
+    /// The retained page and in-memory store remain available for relay fetches.
+    private func dismissInteractiveWindow(session: MacCloudflareHostSession) {
         guard let win = interactiveWindow else { return }
-        if let wv = webView {
-            wv.removeFromSuperview()
-            wv.frame = NSRect(x: 0, y: 0, width: 480, height: 600)
-            wv.autoresizingMask = []
-            hiddenWindow?.contentView = wv
-            hiddenWindow?.orderOut(nil)
-        }
+        let activeSession = interactiveSession ?? session
+        let wv = activeSession.webView
+        wv.removeFromSuperview()
+        wv.frame = NSRect(x: 0, y: 0, width: 480, height: 600)
+        wv.autoresizingMask = []
+        activeSession.hiddenWindow.contentView = wv
+        activeSession.hiddenWindow.orderOut(nil)
         win.delegate = nil
         win.orderOut(nil)
         interactiveWindow = nil
+        interactiveSession = nil
     }
 
-    /// Nuke ALL site data (cookies AND the HTTP cache) before a solve so the challenge
-    /// re-runs from a clean slate. Clearing only cookies was not enough — WKWebView served
-    /// a cached challenge-passed page, returning the same stale cf_clearance every time.
-    private func clearChallengeCookies(for host: String) async {
-        guard let store = webView?.configuration.websiteDataStore else { return }
+    /// Clear this host session's cookies and cache before a repeat solve. Its data store is
+    /// not shared with any other host session.
+    private func clearChallengeData(in session: MacCloudflareHostSession) async {
+        let store = session.webView.configuration.websiteDataStore
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
         await store.removeData(ofTypes: types, modifiedSince: .distantPast)
     }
 
-    private func clearanceHeader(for host: String) async -> String? {
-        guard let store = webView?.configuration.websiteDataStore.httpCookieStore else { return nil }
+    private func clearanceHeader(
+        for host: String,
+        session: MacCloudflareHostSession
+    ) async -> String? {
+        let store = session.webView.configuration.websiteDataStore.httpCookieStore
         let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
             store.getAllCookies { cont.resume(returning: $0) }
         }
@@ -287,7 +375,13 @@ final class MacCloudflareSolver: NSObject, NSWindowDelegate {
     /// android routing its WebView requests through the shared network client.
     /// Returns (status, headers, body) or nil on failure.
     func fetchViaWebView(url: String, method: String, headers: [String: String], bodyBase64: String?) async -> (Int, [String: String], Data)? {
-        guard let wv = webView else { return nil }
+        guard let requestURL = URL(string: url),
+              let host = requestURL.host,
+              let session = hostSessions.existingSession(for: host) else {
+            Self.diag("relay fetch has no solved host session")
+            return nil
+        }
+        let wv = session.webView
         let hdrsJSON: String = (try? String(data: JSONSerialization.data(withJSONObject: headers), encoding: .utf8)) ?? "{}"
         // callAsyncJavaScript awaits the promise (evaluateJavaScript would return the
         // unresolved promise object). Read the body as bytes → base64 so binary (images)
@@ -314,7 +408,7 @@ final class MacCloudflareSolver: NSObject, NSWindowDelegate {
                 contentWorld: .page,
             )
         } catch {
-            Self.diag("relay fetch JS error url=\(url): \(error)")
+            Self.diag(Self.relayFailureDiagnostic(host: host, error: error))
             return nil
         }
         guard let json = raw as? String,
@@ -323,7 +417,7 @@ final class MacCloudflareSolver: NSObject, NSWindowDelegate {
               let status = obj["status"] as? Int,
               let b64 = obj["body"] as? String,
               let bodyData = Data(base64Encoded: b64) else {
-            Self.diag("relay fetch bad response url=\(url)")
+            Self.diag("relay fetch bad response host=\(host)")
             return nil
         }
         let respHeaders = (obj["headers"] as? [String: String]) ?? [:]

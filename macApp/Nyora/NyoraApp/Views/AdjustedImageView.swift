@@ -7,6 +7,7 @@ import ImageIO
 struct AdjustedImageView: View {
     let url: String?
     let paintedImage: NSImage?
+    let helper: NyoraHelperBridge
     let adjustments: ColorAdjustments
     let containerSize: CGSize
     let zoomMode: String // "fit_width", "fit_height", "fill", "fit_center"
@@ -84,7 +85,9 @@ struct AdjustedImageView: View {
         }
         .onAppear {
             if let painted = paintedImage {
-                onImageLoaded?(painted.size)
+                // The parent turns this into a row-height change; report it on the
+                // next turn rather than inside the pass that placed the row.
+                DispatchQueue.main.async { onImageLoaded?(painted.size) }
             } else {
                 loadImage()
             }
@@ -94,7 +97,7 @@ struct AdjustedImageView: View {
             // the adjust pass on the new base so the reader updates LIVE on the
             // current page instead of only after navigating away and back.
             if let newImage {
-                onImageLoaded?(newImage.size)
+                DispatchQueue.main.async { onImageLoaded?(newImage.size) }
                 scheduleAdjust(base: newImage, cacheKey: nil)
             } else {
                 adjustTask?.cancel()
@@ -146,7 +149,7 @@ struct AdjustedImageView: View {
         loadTask?.cancel()
         loadTask = Task {
             do {
-                let (data, _) = try await URLSession.shared.data(from: url)
+                let data = try await helper.imageData(from: url)
                 guard !Task.isCancelled, loadedUrl == urlString else { return }
                 // FULL-resolution decode, but OFF the main thread. The reader's
                 // stall was the decode running on the main actor — not the
@@ -200,7 +203,9 @@ struct AdjustedImageView: View {
 
     private func scheduleAdjust(base: NSImage, cacheKey: String?) {
         adjustTask?.cancel()
-        adjustedImage = nil
+        // Only touch state when there is something to clear — this runs from
+        // onAppear, i.e. inside the layout pass that shows the page.
+        if adjustedImage != nil { adjustedImage = nil }
         adjustTask = Task {
             let result = await ColorFilterEngine.apply(to: base, adjustments: adjustments, cacheKey: cacheKey)
             guard !Task.isCancelled else { return }

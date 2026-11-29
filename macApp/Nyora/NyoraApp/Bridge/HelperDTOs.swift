@@ -70,6 +70,10 @@ struct HelperManga: Decodable, Identifiable, Hashable {
     /// "parser:ASURASCANS") this manga belongs to — so a favourite opens in the
     /// source it was actually saved from, not whatever is selected in Explore.
     var resolvedSourceId: String? { source?.openableId }
+
+    func resolvedSourceID(availableSourceIDs: Set<String>) -> String? {
+        source?.resolvedOpenableID(availableSourceIDs: availableSourceIDs)
+    }
 }
 
 /// The `MangaSourceRef` the engine tags every manga with (Parser/Script/Mihon/Local).
@@ -81,10 +85,35 @@ struct HelperMangaSourceRef: Decodable, Hashable {
     /// Convert to the installed-source id format (`openableHistorySourceId`).
     var openableId: String? {
         if type.hasSuffix(".Parser") { return "parser:\(name)" }
-        if type.hasSuffix(".Script") { return "script:\(name)" }
+        if type.hasSuffix(".Script") {
+            // DataDriven manga refs are encoded as Script(name = "data:<catalogue-id>").
+            // That name is already the helper's complete source identity.
+            if name.lowercased().hasPrefix("data:") { return name }
+            return "script:\(name)"
+        }
         if type.hasSuffix(".Mihon") { return sourceId.map { "mihon:\($0)" } }
         if type.hasSuffix(".Local") { return "local:" }
         return nil
+    }
+
+    /// Resolves a saved source ref against the source ids currently exposed by the helper.
+    /// Legacy Parser refs are allowed one conservative compatibility mapping: an exact,
+    /// case-insensitive suffix match to a single `data:` source.
+    func resolvedOpenableID(availableSourceIDs: Set<String>) -> String? {
+        guard let openableId else { return nil }
+
+        let exactMatches = availableSourceIDs.filter {
+            $0.caseInsensitiveCompare(openableId) == .orderedSame
+        }
+        if exactMatches.count == 1 { return exactMatches.first }
+
+        guard type.hasSuffix(".Parser") else { return nil }
+        let dataDrivenMatches = availableSourceIDs.filter { sourceID in
+            guard sourceID.lowercased().hasPrefix("data:") else { return false }
+            let suffix = String(sourceID.dropFirst("data:".count))
+            return suffix.caseInsensitiveCompare(name) == .orderedSame
+        }
+        return dataDrivenMatches.count == 1 ? dataDrivenMatches.first : nil
     }
 }
 

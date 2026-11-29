@@ -2114,6 +2114,33 @@ struct SettingsView: View {
     @ViewBuilder
     private var sourcesSection: some View {
         Group {
+            settingGroup("DataDriven sources",
+                         footer: "Only DataDriven source catalogues are supported.") {
+                textFieldRow("Catalogue URL", text: $appState.dataDrivenCatalogueURL,
+                             placeholder: "https://example.com/catalogue.json")
+
+                buttonRow(
+                    appState.isApplyingDataDrivenCatalogueURL ? "Updating sources…" : "Update sources",
+                    systemImage: "arrow.down.circle"
+                ) {
+                    Task { await appState.applyDataDrivenCatalogueURL() }
+                }
+                .disabled(appState.isApplyingDataDrivenCatalogueURL)
+
+                if appState.isApplyingDataDrivenCatalogueURL {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Refreshing sources…")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let error = appState.sourceCatalogueError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
             settingGroup("Content & language") {
                 toggleRow("Show 18+ sources", description: "Include adult-only sources in Explore, the catalog, sidebar, and global search.", isOn: Binding(
                     get: { !appState.hideNsfwSources },

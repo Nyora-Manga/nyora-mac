@@ -459,6 +459,7 @@ struct ColorCorrectionSheet: View {
                 AdjustedImageView(
                     url: url.absoluteString,
                     paintedImage: nil,
+                    helper: appState.helper,
                     adjustments: adjustments,
                     containerSize: CGSize(width: 180, height: 252),
                     zoomMode: "fill"

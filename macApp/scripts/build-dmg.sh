@@ -17,15 +17,18 @@ BUILD="$NYORA_MAC/build"
 STAGING="$BUILD/dmg-staging"
 APP_BUNDLE="$STAGING/Nyora.app"
 DMG_OUT="$BUILD/Nyora.dmg"
+# SwiftPM persists absolute artifact paths in its build directory. Keep the
+# release build in an explicit scratch directory so packaging still works when
+# the checkout is moved (and allow CI to provide an already-warmed directory).
+SWIFT_SCRATCH="${NYORA_SWIFT_SCRATCH_PATH:-$BUILD/swift-build}"
+SWIFT_BIN_DIR=""
 
 # ── Architecture ──────────────────────────────────────────────────────────────
 HOST_ARCH=$(uname -m)
 if [[ "$HOST_ARCH" == "arm64" ]]; then
     JRE_ARCH="aarch64"
-    SWIFT_TRIPLE="arm64-apple-macosx"
 else
     JRE_ARCH="x64"
-    SWIFT_TRIPLE="x86_64-apple-macosx"
 fi
 
 JRE_CACHE="$BUILD/jre-cache/$JRE_ARCH"
@@ -84,7 +87,8 @@ build_jar() {
 build_swift() {
     echo "→ Building Swift app (release)…"
     cd "$NYORA_MAC/macApp"
-    swift build -c release
+    swift build --scratch-path "$SWIFT_SCRATCH" -c release --disable-sandbox
+    SWIFT_BIN_DIR=$(swift build --scratch-path "$SWIFT_SCRATCH" -c release --show-bin-path)
     echo "✓ Swift app built"
 }
 
@@ -96,7 +100,7 @@ assemble_app() {
     mkdir -p "$APP_BUNDLE/Contents/Resources"
 
     # Executable
-    cp "$NYORA_MAC/macApp/.build/$SWIFT_TRIPLE/release/Nyora" \
+    cp "$SWIFT_BIN_DIR/Nyora" \
        "$APP_BUNDLE/Contents/MacOS/Nyora"
     chmod +x "$APP_BUNDLE/Contents/MacOS/Nyora"
 
@@ -117,7 +121,7 @@ assemble_app() {
     cp -R "$JRE_CACHE" "$APP_BUNDLE/Contents/Resources/jre"
 
     # SPM dependency resource bundles.
-    for b in "$NYORA_MAC/macApp/.build/$SWIFT_TRIPLE/release/"*.bundle; do
+    for b in "$SWIFT_BIN_DIR/"*.bundle; do
         [ -d "$b" ] && cp -R "$b" "$APP_BUNDLE/Contents/Resources/"
     done
 

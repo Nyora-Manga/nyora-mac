@@ -3,6 +3,198 @@ import SwiftUI
 import Combine
 import CoreImage.CIFilterBuiltins
 
+enum LegacyCuratedSourceMigration: Equatable {
+    case unchanged
+    case replace(Set<String>?)
+}
+
+struct DataDrivenCatalogueSnapshot {
+    let sources: [SourceSummary]
+    let catalog: [HelperCatalogEntry]
+}
+
+struct DataDrivenCatalogueOperations {
+    let replace: (String) async throws -> [SourceSummary]
+    let reload: () async throws -> DataDrivenCatalogueSnapshot
+}
+
+struct SourceBootstrapOperations {
+    let fetch: () async throws -> [SourceSummary]
+    let setInstalled: ([String]) async throws -> [SourceSummary]
+}
+
+struct PendingLegacyCuratedSourceMigration: Equatable {
+    let curatedSourceIDs: Set<String>?
+
+    /// `nil` represents the legacy all-sources state and must not be sent as an
+    /// empty installed set to the helper. A concrete set is the migrated subset.
+    var installedSourceIDsToMirror: Set<String>? { curatedSourceIDs }
+}
+
+final class SourceCatalogueSettings {
+    static let defaultURL = "https://raw.githubusercontent.com/Nyora-Manga/nyora-data-driven/main/catalogue.json"
+
+    private enum Keys {
+        static let url = "nyora.sources.dataDrivenCatalogueURL"
+        static let curatedSourceIDs = "nyora.sources.curated.v1"
+        static let curatedMigrationVersion = "nyora.sources.curatedMigrationVersion"
+    }
+
+    private static let currentCuratedMigrationVersion = 1
+
+    private let defaults: UserDefaults
+
+    /// Mirrors the persisted parser-name contract in shared `LegacyMangaId.kt`.
+    /// Catalogue ids changed spelling for a small set of sources, but existing Mac
+    /// curation still stores the historical parser enum names.
+    private static func legacyParserSourceName(for bareSourceID: String) -> String {
+        switch bareSourceID.lowercased() {
+        case "manganelo": return "MANGANELO_COM"
+        case "mangafire_es_la": return "MANGAFIRE_ESLA"
+        case "mangafire_pt_br": return "MANGAFIRE_PTBR"
+        case "maid-id": return "MAID_ID"
+        case "shiro-doujin": return "SHIRO_DOUJIN"
+        case "komikindo-info": return "KOMIKINDO_INFO"
+        case "mangabat": return "HMANGABAT"
+        case "asurascans": return "ASURASCANS_US"
+        case "webtoons": return "WEBTOONS_EN"
+        default: return bareSourceID.uppercased()
+        }
+    }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    var url: String {
+        defaults.string(forKey: Keys.url) ?? Self.defaultURL
+    }
+
+    func persist(url: String) {
+        defaults.set(url, forKey: Keys.url)
+    }
+
+    var curatedSourceIDs: Set<String>? {
+        guard let values = defaults.array(forKey: Keys.curatedSourceIDs) as? [String] else {
+            return nil
+        }
+        return Set(values)
+    }
+
+    func persist(curatedSourceIDs: Set<String>?) {
+        if let curatedSourceIDs {
+            defaults.set(Array(curatedSourceIDs).sorted(), forKey: Keys.curatedSourceIDs)
+        } else {
+            defaults.removeObject(forKey: Keys.curatedSourceIDs)
+        }
+    }
+
+    /// Convert old parser catalogue ids to their DataDriven equivalents using the
+    /// persisted parser-name contract. If most legacy ids cannot be represented,
+    /// returning `nil` restores the safe uncurated/all-sources default.
+    static func legacyCuratedSourceMigration(
+        storedIDs: Set<String>?,
+        availableSourceIDs: Set<String>
+    ) -> LegacyCuratedSourceMigration {
+        guard let storedIDs else { return .unchanged }
+
+        let legacyIDs = storedIDs.filter { $0.lowercased().hasPrefix("parser:") }
+        guard !legacyIDs.isEmpty else { return .unchanged }
+
+        let dataDrivenIDs = availableSourceIDs.filter { $0.lowercased().hasPrefix("data:") }
+        // Source loading has not produced the DataDriven catalogue yet. Defer instead of
+        // treating a transient empty response as proof that every legacy id disappeared.
+        guard !dataDrivenIDs.isEmpty else { return .unchanged }
+
+        // The old onboarding flow commonly persisted nearly the entire parser catalogue
+        // to represent "all sources". Keeping only the ids that survived the engine change
+        // would accidentally turn that default into a restrictive subset. Treat a legacy
+        // set at least 80% the size of the available catalogue as the old all-sources state.
+        if legacyIDs.count * 5 >= dataDrivenIDs.count * 4 {
+            return .replace(nil)
+        }
+
+        var candidatesByLegacyName: [String: [String]] = [:]
+        for sourceID in dataDrivenIDs {
+            let suffix = String(sourceID.dropFirst("data:".count))
+            let legacyName = legacyParserSourceName(for: suffix)
+            candidatesByLegacyName[legacyName, default: []].append(sourceID)
+        }
+
+        let mappedLegacyIDs = Set(legacyIDs.compactMap { legacyID -> String? in
+            let suffix = String(legacyID.dropFirst("parser:".count))
+            let legacyName = legacyParserSourceName(for: suffix)
+            guard let candidates = candidatesByLegacyName[legacyName], candidates.count == 1 else {
+                return nil
+            }
+            return candidates[0]
+        })
+        let modernIDs = storedIDs.subtracting(legacyIDs)
+
+        // A majority-quality mapping preserves the old selection. Below that threshold,
+        // an overwhelmingly legacy set would still hide almost the entire new catalogue,
+        // so restore its uncurated default. Small legacy remnants are simply discarded.
+        if mappedLegacyIDs.count * 2 >= legacyIDs.count {
+            return .replace(modernIDs.union(mappedLegacyIDs))
+        }
+        if legacyIDs.count > modernIDs.count {
+            return .replace(nil)
+        }
+        return .replace(modernIDs)
+    }
+
+    /// Applies migration version 1 at most once. An empty/unavailable source list does not
+    /// consume the migration, allowing the first successful helper response to perform it.
+    @discardableResult
+    func migrateLegacyCuratedSources(availableSourceIDs: Set<String>) -> Set<String>? {
+        guard let migration = pendingLegacyCuratedSourceMigration(
+            availableSourceIDs: availableSourceIDs
+        ) else {
+            return curatedSourceIDs
+        }
+
+        completeLegacyCuratedSourceMigration(migration)
+        return migration.curatedSourceIDs
+    }
+
+    func pendingLegacyCuratedSourceMigration(
+        availableSourceIDs: Set<String>
+    ) -> PendingLegacyCuratedSourceMigration? {
+        guard defaults.integer(forKey: Keys.curatedMigrationVersion)
+                < Self.currentCuratedMigrationVersion else {
+            return nil
+        }
+
+        switch Self.legacyCuratedSourceMigration(
+            storedIDs: curatedSourceIDs,
+            availableSourceIDs: availableSourceIDs
+        ) {
+        case .unchanged:
+            return nil
+        case .replace(let migratedIDs):
+            return PendingLegacyCuratedSourceMigration(curatedSourceIDs: migratedIDs)
+        }
+    }
+
+    func completeLegacyCuratedSourceMigration(
+        _ migration: PendingLegacyCuratedSourceMigration
+    ) {
+        persist(curatedSourceIDs: migration.curatedSourceIDs)
+        defaults.set(Self.currentCuratedMigrationVersion, forKey: Keys.curatedMigrationVersion)
+    }
+
+    static func validatedURL(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "https",
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
 /// Per-page translation snapshot consumed by the translation sheet.
 struct PageTranslation {
     let pageImage: NSImage?
@@ -78,6 +270,9 @@ final class AppState: ObservableObject {
     @Published var selectedSourceId: String?
     @Published var pendingNavigation: NavDestination?
     @Published var catalog: [HelperCatalogEntry] = []
+    @Published var dataDrivenCatalogueURL: String
+    @Published var sourceCatalogueError: String?
+    @Published var isApplyingDataDrivenCatalogueURL = false
     @Published var isCatalogPresented: Bool = false
     @Published var isCatalogLoading: Bool = false
     @Published var detailsIsFavourited: Bool = false
@@ -113,18 +308,12 @@ final class AppState: ObservableObject {
     // flag ("just a UI guard"), so we replicate that here: a persisted id set that we
     // overlay onto every source/catalog list. `nil` ⇒ uncustomized (all sources count as
     // installed, exactly like the web's default).
-    private static let curatedKey = "nyora.sources.curated.v1"
-    @Published private(set) var curatedSourceIds: Set<String>? = {
-        guard let arr = UserDefaults.standard.array(forKey: AppState.curatedKey) as? [String] else { return nil }
-        return Set(arr)
-    }()
+    private let sourceCatalogueSettings: SourceCatalogueSettings
+    private let dataDrivenCatalogueOperations: DataDrivenCatalogueOperations?
+    @Published private(set) var curatedSourceIds: Set<String>?
 
     private func persistCuratedSources() {
-        if let ids = curatedSourceIds {
-            UserDefaults.standard.set(Array(ids), forKey: Self.curatedKey)
-        } else {
-            UserDefaults.standard.removeObject(forKey: Self.curatedKey)
-        }
+        sourceCatalogueSettings.persist(curatedSourceIDs: curatedSourceIds)
     }
 
     /// Overlay the curated set onto a freshly-fetched source list. With no curation the
@@ -140,8 +329,14 @@ final class AppState: ObservableObject {
     }
 
     /// Central setters so every load path applies curation consistently.
-    private func setSources(_ list: [SourceSummary]) { sources = applyingCuration(list) }
-    private func setCatalog(_ list: [HelperCatalogEntry]) { catalog = applyingCuration(catalog: list) }
+    private func setSources(_ list: [SourceSummary]) {
+        curatedSourceIds = sourceCatalogueSettings.curatedSourceIDs
+        sources = applyingCuration(list)
+    }
+    private func setCatalog(_ list: [HelperCatalogEntry]) {
+        curatedSourceIds = sourceCatalogueSettings.curatedSourceIDs
+        catalog = applyingCuration(catalog: list)
+    }
 
     /// Materialize the curated set from the current installed sources when it's still `nil`
     /// (uncustomized). Needed before an individual install/uninstall can mutate it — the web
@@ -370,6 +565,19 @@ final class AppState: ObservableObject {
     /// per-source results from a stale run never leak into the new result set.
     private var globalSearchToken = UUID()
     private var cancellables = Set<AnyCancellable>()
+    private let sourceBootstrapOperations: SourceBootstrapOperations?
+
+    init(
+        sourceCatalogueSettings: SourceCatalogueSettings = SourceCatalogueSettings(),
+        dataDrivenCatalogueOperations: DataDrivenCatalogueOperations? = nil,
+        sourceBootstrapOperations: SourceBootstrapOperations? = nil
+    ) {
+        self.sourceCatalogueSettings = sourceCatalogueSettings
+        self.dataDrivenCatalogueOperations = dataDrivenCatalogueOperations
+        self.sourceBootstrapOperations = sourceBootstrapOperations
+        self.dataDrivenCatalogueURL = sourceCatalogueSettings.url
+        self.curatedSourceIds = sourceCatalogueSettings.curatedSourceIDs
+    }
 
     func bootstrap() async {
         // CRITICAL: readerPageIndex / readerMode / activeChapter live on the child
@@ -420,7 +628,7 @@ final class AppState: ObservableObject {
                     // Fan-out the initial reloads in parallel — they touch
                     // disjoint helper endpoints, so serializing them just
                     // added latency on first launch.
-                    async let sources = self.refreshSources()
+                    async let sources = self.bootstrapSources()
                     async let history = self.reloadHistory()
                     async let favs = self.reloadFavourites()
                     async let bms = self.reloadBookmarks()
@@ -440,11 +648,46 @@ final class AppState: ObservableObject {
     }
 
     func refreshSources() async {
+        await loadSourcesAndMigrateLegacyCuration()
+    }
+
+    func bootstrapSources() async {
+        await loadSourcesAndMigrateLegacyCuration()
+    }
+
+    private func loadSourcesAndMigrateLegacyCuration() async {
         isLoading = true
         defer { isLoading = false }
         do {
-            let list = try await helper.fetchSources()
-            setSources(list)
+            let fetched: [SourceSummary]
+            if let sourceBootstrapOperations {
+                fetched = try await sourceBootstrapOperations.fetch()
+            } else {
+                fetched = try await helper.fetchSources()
+            }
+
+            if let migration = sourceCatalogueSettings.pendingLegacyCuratedSourceMigration(
+                availableSourceIDs: Set(fetched.map(\.id))
+            ) {
+                let effectiveSources: [SourceSummary]
+                if let ids = migration.installedSourceIDsToMirror {
+                    let sortedIDs = ids.sorted()
+                    if let sourceBootstrapOperations {
+                        effectiveSources = try await sourceBootstrapOperations.setInstalled(sortedIDs)
+                    } else {
+                        effectiveSources = try await helper.setInstalledSources(ids: sortedIDs)
+                    }
+                } else {
+                    // The old curated value represented all sources. Clearing the local
+                    // curation restores that state; sending [] would uninstall everything.
+                    effectiveSources = fetched
+                }
+                sourceCatalogueSettings.completeLegacyCuratedSourceMigration(migration)
+                curatedSourceIds = migration.curatedSourceIDs
+                sources = applyingCuration(effectiveSources)
+            } else {
+                setSources(fetched)
+            }
         } catch {
             statusMessage = "Failed to load sources: \(error.localizedDescription)"
         }
@@ -458,6 +701,52 @@ final class AppState: ObservableObject {
             statusMessage = "Loaded \(sources.count) sources"
         } catch {
             statusMessage = "Catalog refresh failed: \(error.localizedDescription)"
+        }
+    }
+
+    func applyDataDrivenCatalogueURL() async {
+        guard let validatedURL = SourceCatalogueSettings.validatedURL(dataDrivenCatalogueURL) else {
+            sourceCatalogueError = "Use an HTTPS DataDriven catalogue URL."
+            return
+        }
+
+        sourceCatalogueError = nil
+        isApplyingDataDrivenCatalogueURL = true
+        defer { isApplyingDataDrivenCatalogueURL = false }
+        do {
+            let replacementSources: [SourceSummary]
+            if let dataDrivenCatalogueOperations {
+                replacementSources = try await dataDrivenCatalogueOperations.replace(validatedURL)
+            } else {
+                replacementSources = try await helper.replaceCatalogue(url: validatedURL)
+                    .map(SourceSummary.init)
+            }
+
+            // The helper accepted and installed this catalogue. Persist that fact before
+            // best-effort reloads, which may fail independently after the update succeeded.
+            sourceCatalogueSettings.persist(url: validatedURL)
+            dataDrivenCatalogueURL = validatedURL
+            setSources(replacementSources)
+
+            do {
+                let snapshot: DataDrivenCatalogueSnapshot
+                if let dataDrivenCatalogueOperations {
+                    snapshot = try await dataDrivenCatalogueOperations.reload()
+                } else {
+                    snapshot = DataDrivenCatalogueSnapshot(
+                        sources: try await helper.fetchSources(),
+                        catalog: try await helper.catalog()
+                    )
+                }
+                setSources(snapshot.sources)
+                setCatalog(snapshot.catalog)
+                statusMessage = "DataDriven sources updated"
+            } catch {
+                sourceCatalogueError = "DataDriven catalogue saved, but source refresh failed: \(error.localizedDescription)"
+                statusMessage = "DataDriven catalogue saved; source refresh incomplete"
+            }
+        } catch {
+            sourceCatalogueError = "DataDriven update failed: \(error.localizedDescription)"
         }
     }
 
@@ -997,8 +1286,9 @@ final class AppState: ObservableObject {
     /// source ref (favourites) or from a history row — so it opens in the RIGHT
     /// (synced) source, not whatever is currently selected in Explore.
     func resolveMangaLocation(forMangaId id: String) -> (sourceId: String, mangaUrl: String)? {
+        let availableSourceIDs = Set(sources.map(\.id))
         if let fav = favourites.first(where: { $0.id == id }),
-           let sid = fav.resolvedSourceId, sources.contains(where: { $0.id == sid }) {
+           let sid = fav.resolvedSourceID(availableSourceIDs: availableSourceIDs) {
             return (sid, fav.url)
         }
         if let row = history.first(where: { $0.mangaId == id }) {
@@ -1014,7 +1304,7 @@ final class AppState: ObservableObject {
     func openFavouriteManga(_ manga: HelperManga) async {
         // Prefer the manga's OWN source (where it was saved), then a history match,
         // then the currently-selected / first installed source as a fallback.
-        let resolved = (manga.resolvedSourceId.flatMap { sid in sources.contains(where: { $0.id == sid }) ? sid : nil })
+        let resolved = manga.resolvedSourceID(availableSourceIDs: Set(sources.map(\.id)))
             ?? history.first(where: { $0.mangaId == manga.id })?.sourceId
         guard let sid = resolved ?? selectedSourceId ?? sources.first(where: { $0.isInstalled })?.id else {
             statusMessage = "No installed source — open a source in Explore first."

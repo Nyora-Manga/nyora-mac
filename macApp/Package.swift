@@ -44,5 +44,10 @@ let package = Package(
                 .unsafeFlags(["-L/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/swift"]),
             ]
         ),
+        .testTarget(
+            name: "NyoraTests",
+            dependencies: ["NyoraApp"],
+            path: "Nyora/NyoraTests"
+        ),
     ]
 )

@@ -408,6 +408,7 @@ struct PreferencesOnboardingView: View {
 
                 ScrollView {
                     VStack(spacing: 14) {
+                        dataDrivenCatalogueCard
                         if loadFailed { fallbackCard } else { nsfwCard; languagesCard }
                     }
                     .padding(.bottom, 12)
@@ -450,6 +451,56 @@ struct PreferencesOnboardingView: View {
                 .padding(.top, 2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The catalogue must be selectable before language choices so an update is
+    /// immediately reflected in the source list below.
+    private var dataDrivenCatalogueCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("DataDriven sources")
+                .font(.onboard(15, weight: .semibold))
+                .foregroundStyle(Mono.ink)
+
+            TextField("DataDriven catalogue URL", text: $appState.dataDrivenCatalogueURL)
+                .textFieldStyle(.roundedBorder)
+                .disableAutocorrection(true)
+
+            HStack(spacing: 10) {
+                Button {
+                    Task {
+                        await appState.applyDataDrivenCatalogueURL()
+                        if appState.sourceCatalogueError == nil {
+                            await load()
+                        }
+                    }
+                } label: {
+                    Label(
+                        appState.isApplyingDataDrivenCatalogueURL ? "Updating sources…" : "Update sources",
+                        systemImage: "arrow.down.circle"
+                    )
+                }
+                .disabled(appState.isApplyingDataDrivenCatalogueURL)
+
+                if appState.isApplyingDataDrivenCatalogueURL {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+
+            if let error = appState.sourceCatalogueError {
+                Text(error)
+                    .font(.onboard(12, weight: .medium))
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("Only DataDriven source catalogues are supported.")
+                .font(.onboard(12, weight: .regular))
+                .foregroundStyle(Mono.subtle)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .background(cardBackground)
     }
 
     private var nsfwCard: some View {

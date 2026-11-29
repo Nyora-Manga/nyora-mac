@@ -140,15 +140,29 @@ struct RootView: View {
         .onChange(of: appState.pendingNavigation) { _, new in
             if let new {
                 selectedDestination = new
-                _ = appState.consumeNavigation()
+                // Clear the request on the NEXT run-loop turn. Writing the published
+                // `pendingNavigation` back to nil here re-invalidates the whole tree
+                // inside the same display cycle as the destination switch, and AppKit
+                // aborts the process once a window needs more than a handful of
+                // update-constraints passes in one cycle (the reader enter/exit
+                // transition already spends most of that budget).
+                DispatchQueue.main.async { _ = appState.consumeNavigation() }
             }
         }
         // Immersive reader: collapse the sidebar for a full-bleed page; restore it
         // everywhere else.
+        //
+        // Deliberately NOT animated. Animating the NavigationSplitView collapse
+        // costs 1–2 extra update-constraints passes in the display cycle that
+        // switches panes, on top of the toolbar hide/show and the reader chrome
+        // appearing. AppKit aborts the process ("The window has been marked as
+        // needing another update-constraints pass, but it has already had more
+        // passes than there are views in the window") once a single cycle needs
+        // ~7–8 such passes, and the reader transition was sitting right at that
+        // edge — one image landing or a hover wake in the same cycle crashed the
+        // app. See NyoraTests/LayoutLoopHarnessTests for the measurement.
         .onChange(of: selectedDestination) { _, dest in
-            withAnimation(.easeInOut(duration: 0.25)) {
-                columnVisibility = (dest == .reader) ? .detailOnly : .automatic
-            }
+            columnVisibility = (dest == .reader) ? .detailOnly : .automatic
         }
         .onAppear {
             columnVisibility = (selectedDestination == .reader) ? .detailOnly : .automatic
