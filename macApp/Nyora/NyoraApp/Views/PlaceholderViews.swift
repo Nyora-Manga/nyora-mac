@@ -2428,6 +2428,7 @@ struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var backupSession = NyoraBackupRestoreSession()
     @State private var selected: SettingsCategory = .appearance
+    @State private var syncEmail: String = ""
     @State private var syncPassword: String = ""
     @State private var cacheUsageBytes: Int = 0
     @State private var dbSizeBytes: Int = 0
@@ -2828,9 +2829,9 @@ struct SettingsView: View {
                 settingGroup("Account") {
                     if status.isAuthenticated {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(status.userId)
+                            Text(status.email.isEmpty ? status.userId : status.email)
                                 .font(.headline)
-                            Text("Authenticated via Google")
+                            Text("Signed in to Nyora Cloud")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -2845,17 +2846,32 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Not signed in")
                                 .font(.headline)
-                            Text("Sign in to sync your library across devices using Supabase.")
+                            Text("Sign in with your Nyora email and password to sync across devices.")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
+
+                            TextField("Email", text: $syncEmail)
+                                .textFieldStyle(.roundedBorder)
+                                .textContentType(.emailAddress)
+                                .padding(.top, 8)
+                            SecureField("Password", text: $syncPassword)
+                                .textFieldStyle(.roundedBorder)
+                                .textContentType(.password)
+                                .onSubmit { authenticateSync(register: false) }
                         }
                         .padding(14)
 
                         rowSeparator
 
-                        buttonRow("Sign in with Google", systemImage: "person.crop.circle.badge.plus", assetImage: "GoogleG") {
-                            guard !appState.isSupabaseSigningIn else { return }
-                            signInWithGoogle(status: status)
+                        buttonRow("Sign in", systemImage: "person.crop.circle.badge.checkmark") {
+                            authenticateSync(register: false)
+                        }
+                        .opacity(appState.isSupabaseSigningIn ? 0.5 : 1.0)
+
+                        rowSeparator
+
+                        buttonRow("Create account", systemImage: "person.badge.plus") {
+                            authenticateSync(register: true)
                         }
                         .opacity(appState.isSupabaseSigningIn ? 0.5 : 1.0)
                     }
@@ -2882,20 +2898,22 @@ struct SettingsView: View {
         }
     }
 
-    private func signInWithGoogle(status: SupabaseStatusResponse) {
+    private func authenticateSync(register: Bool) {
         guard !appState.isSupabaseSigningIn else { return }
+        let email = syncEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard email.contains("@"), !syncPassword.isEmpty else {
+            appState.statusMessage = "Enter a valid email address and password."
+            return
+        }
+        if register && syncPassword.count < 6 {
+            appState.statusMessage = "Use a password with at least 6 characters."
+            return
+        }
         Task {
-            appState.isSupabaseSigningIn = true
-            appState.statusMessage = "Opening Google sign-in..."
-            defer { appState.isSupabaseSigningIn = false }
-
-            switch await SupabaseGoogleAuthHelper.signIn(serverClientID: status.googleServerClientId) {
-            case .success(let idToken):
-                _ = await appState.supabaseSignIn(idToken: idToken)
-            case .cancelled:
-                appState.statusMessage = "Google sign-in canceled"
-            case .failure(let message):
-                appState.statusMessage = "Google sign-in failed: \(message)"
+            if register {
+                _ = await appState.supabaseRegister(email: email, password: syncPassword)
+            } else {
+                _ = await appState.supabaseSignIn(email: email, password: syncPassword)
             }
         }
     }
@@ -3351,7 +3369,7 @@ private struct SettingsButtonRow: View {
 }
 
 @MainActor
-private struct BackupRestorePreviewView: View {
+struct BackupRestorePreviewView: View {
     @EnvironmentObject private var appState: AppState
     @ObservedObject var session: NyoraBackupRestoreSession
     @Binding var isPresented: Bool

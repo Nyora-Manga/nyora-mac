@@ -1791,7 +1791,7 @@ private extension NSImage {
 }
 
 extension AppState {
-    // MARK: - Supabase Sync
+    // MARK: - Nyora Sync
 
     func refreshSupabaseStatus() async {
         do {
@@ -1801,31 +1801,33 @@ extension AppState {
         }
     }
 
-    func supabaseSignIn(idToken: String) async -> Bool {
+    func supabaseSignIn(email: String, password: String) async -> Bool {
+        await authenticateNyoraSync(email: email, password: password, register: false)
+    }
+
+    func supabaseRegister(email: String, password: String) async -> Bool {
+        await authenticateNyoraSync(email: email, password: password, register: true)
+    }
+
+    private func authenticateNyoraSync(email: String, password: String, register: Bool) async -> Bool {
         isSupabaseSigningIn = true
-        statusMessage = "Signing in with Google..."
-        print("DEBUG: supabaseSignIn started. idToken length: \(idToken.count)")
+        statusMessage = register ? "Creating your Nyora account..." : "Signing in to Nyora Sync..."
         defer { isSupabaseSigningIn = false }
         do {
-            let ok = try await helper.supabaseSignIn(idToken: idToken)
-            print("DEBUG: helper.supabaseSignIn returned: \(ok)")
-            await refreshSupabaseStatus()
-            print("DEBUG: after refreshSupabaseStatus: isAuthenticated=\(supabaseStatus?.isAuthenticated ?? false)")
-            if ok {
-                // Refresh library after sign in to get cloud data
-                await reloadFavourites()
-                await reloadHistory()
-                await reloadBookmarks()
-                await reloadUpdates()
-                await reloadCategories()
-                statusMessage = "Signed in. Syncing library..."
+            let ok = if register {
+                try await helper.supabaseRegister(email: email, password: password)
             } else {
-                statusMessage = "Supabase sign-in failed"
+                try await helper.supabaseSignIn(email: email, password: password)
+            }
+            await refreshSupabaseStatus()
+            if ok {
+                statusMessage = register ? "Account created. Choose how to sync this device." : "Signed in. Choose how to sync this device."
+            } else {
+                statusMessage = register ? "Account creation failed" : "Sign-in failed"
             }
             return ok
         } catch {
-            print("Supabase sign in error: \(error)")
-            statusMessage = "Supabase sign-in failed: \(error.localizedDescription)"
+            statusMessage = (register ? "Account creation failed: " : "Sign-in failed: ") + error.localizedDescription
             return false
         }
     }
@@ -1835,11 +1837,12 @@ extension AppState {
             try await helper.supabaseSignOut()
             await refreshSupabaseStatus()
         } catch {
-            print("Supabase sign out error: \(error)")
+            statusMessage = "Sign-out failed: \(error.localizedDescription)"
         }
     }
 
-    func supabaseSync() async {
+    @discardableResult
+    func supabaseSync() async -> Bool {
         isSupabaseSyncing = true
         statusMessage = "Syncing library with cloud..."
         defer { isSupabaseSyncing = false }
@@ -1848,13 +1851,15 @@ extension AppState {
             await refreshSupabaseStatus()
             await reloadAllDataAfterSync()
             statusMessage = "Sync complete"
+            return true
         } catch {
-            print("Supabase sync error: \(error)")
             statusMessage = "Sync failed: \(error.localizedDescription)"
+            return false
         }
     }
 
-    func supabaseRestoreFromCloud() async {
+    @discardableResult
+    func supabaseRestoreFromCloud() async -> Bool {
         isSupabaseSyncing = true
         statusMessage = "Restoring library from cloud..."
         defer { isSupabaseSyncing = false }
@@ -1863,14 +1868,16 @@ extension AppState {
             await refreshSupabaseStatus()
             await reloadAllDataAfterSync()
             statusMessage = "Restore complete"
+            return true
         } catch {
-            print("Supabase restore error: \(error)")
             statusMessage = "Restore failed: \(error.localizedDescription)"
+            return false
         }
     }
 
     func supabaseHasLocalData() async -> Bool {
-        (try? await helper.supabaseHasLocalData()) ?? false
+        // A failed local-data check must not select replacement automatically.
+        (try? await helper.supabaseHasLocalData()) ?? true
     }
 
     private func reloadAllDataAfterSync() async {

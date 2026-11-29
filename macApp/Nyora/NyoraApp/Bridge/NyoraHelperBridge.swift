@@ -74,6 +74,47 @@ struct SupabaseOkResponse: Decodable, Sendable {
     let ok: Bool
 }
 
+struct NyoraSyncRoute: Sendable {
+    let path: String
+    let queryItems: [URLQueryItem]
+
+    static let status = NyoraSyncRoute(path: "/nyorasync/status", queryItems: [])
+    static let signOut = NyoraSyncRoute(path: "/nyorasync/signout", queryItems: [])
+    static let sync = NyoraSyncRoute(path: "/nyorasync/sync", queryItems: [])
+    static let restoreFromCloud = NyoraSyncRoute(path: "/nyorasync/restore-from-cloud", queryItems: [])
+    static let hasLocalData = NyoraSyncRoute(path: "/nyorasync/has-local-data", queryItems: [])
+
+    static func signIn(email: String, password: String) -> NyoraSyncRoute {
+        credentials(path: "/nyorasync/signin", email: email, password: password)
+    }
+
+    static func register(email: String, password: String) -> NyoraSyncRoute {
+        credentials(path: "/nyorasync/register", email: email, password: password)
+    }
+
+    private static func credentials(path: String, email: String, password: String) -> NyoraSyncRoute {
+        NyoraSyncRoute(
+            path: path,
+            queryItems: [
+                URLQueryItem(name: "email", value: email.trimmingCharacters(in: .whitespacesAndNewlines)),
+                URLQueryItem(name: "password", value: password),
+            ]
+        )
+    }
+}
+
+enum NyoraHelperEndpoint {
+    static func url(base: URL, route: NyoraSyncRoute) -> URL? {
+        let path = route.path.drop(while: { $0 == "/" })
+        var components = URLComponents(
+            url: base.appendingPathComponent(String(path)),
+            resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = route.queryItems.isEmpty ? nil : route.queryItems
+        return components?.url
+    }
+}
+
 actor NyoraHelperBridge {
     struct HelperState {
         var status: HelperStatus
@@ -602,32 +643,37 @@ actor NyoraHelperBridge {
         return response.entries.map { MangaSummary($0, sourceName: sourceId) }
     }
 
-    // MARK: Supabase
+    // MARK: Nyora Sync
 
     func supabaseStatus() async throws -> SupabaseStatusResponse {
-        try await get("/supabase/status")
+        try await get(.status)
     }
 
-    func supabaseSignIn(idToken: String) async throws -> Bool {
-        let response: SupabaseOkResponse = try await post("/supabase/signin?idToken=\(idToken.urlEscaped)")
+    func supabaseSignIn(email: String, password: String) async throws -> Bool {
+        let response: SupabaseOkResponse = try await post(.signIn(email: email, password: password))
+        return response.ok
+    }
+
+    func supabaseRegister(email: String, password: String) async throws -> Bool {
+        let response: SupabaseOkResponse = try await post(.register(email: email, password: password))
         return response.ok
     }
 
     func supabaseSignOut() async throws {
-        let _: SupabaseOkResponse = try await post("/supabase/signout")
+        let _: SupabaseOkResponse = try await post(.signOut)
     }
 
     func supabaseSync() async throws {
-        let _: SupabaseOkResponse = try await post("/supabase/sync")
+        let _: SupabaseOkResponse = try await post(.sync)
     }
 
     func supabaseRestoreFromCloud() async throws {
-        let _: SupabaseOkResponse = try await post("/supabase/restore-from-cloud")
+        let _: SupabaseOkResponse = try await post(.restoreFromCloud)
     }
 
     func supabaseHasLocalData() async throws -> Bool {
         struct Response: Decodable { let hasLocalData: Bool }
-        let resp: Response = try await get("/supabase/has-local-data")
+        let resp: Response = try await get(.hasLocalData)
         return resp.hasLocalData
     }
 
@@ -717,6 +763,22 @@ actor NyoraHelperBridge {
         return try await call(path: path, method: "POST")
     }
 
+    private func get<T: Decodable>(_ route: NyoraSyncRoute) async throws -> T {
+        try await call(route: route, method: "GET")
+    }
+
+    private func post<T: Decodable>(_ route: NyoraSyncRoute) async throws -> T {
+        try await call(route: route, method: "POST")
+    }
+
+    private func call<T: Decodable>(route: NyoraSyncRoute, method: String) async throws -> T {
+        guard let base = baseUrl,
+              let url = NyoraHelperEndpoint.url(base: base, route: route) else {
+            throw HelperError(error: "Helper not connected")
+        }
+        return try await call(url: url, method: method, displayPath: route.path)
+    }
+
     private func call<T: Decodable>(path: String, method: String, timeout: TimeInterval? = nil,
                                     triedCloudflare: Bool = false) async throws -> T {
         guard let base = baseUrl else { throw HelperError(error: "Helper not connected") }
@@ -730,7 +792,14 @@ actor NyoraHelperBridge {
         } else {
             withQuery = url
         }
-        var request = URLRequest(url: withQuery)
+        return try await call(url: withQuery, method: method, timeout: timeout,
+                              triedCloudflare: triedCloudflare, displayPath: path)
+    }
+
+    private func call<T: Decodable>(url: URL, method: String, timeout: TimeInterval? = nil,
+                                    triedCloudflare: Bool = false,
+                                    displayPath: String) async throws -> T {
+        var request = URLRequest(url: url)
         request.httpMethod = method
         if let timeout { request.timeoutInterval = timeout }
         let (data, response) = try await session.data(for: request)
@@ -744,7 +813,8 @@ actor NyoraHelperBridge {
                 if let host = helperErr.cloudflareHost, !triedCloudflare,
                    let cookieHeader = await MacCloudflareSolver.shared.solve(host: host) {
                     await postCloudflareClearance(host: host, cookieHeader: cookieHeader)
-                    return try await call(path: path, method: method, timeout: timeout, triedCloudflare: true)
+                    return try await call(url: url, method: method, timeout: timeout,
+                                          triedCloudflare: true, displayPath: displayPath)
                 }
                 throw helperErr
             }
@@ -757,8 +827,8 @@ actor NyoraHelperBridge {
                 throw helperErr
             }
             let rawBody = String(decoding: data.prefix(2000), as: UTF8.self)
-            print("[NyoraHelperBridge] Decode failed for \(method) \(path): \(error.localizedDescription). Body: \(rawBody)")
-            throw HelperError(error: "Content unavailable for \(method) \(path). Please try again later.")
+            print("[NyoraHelperBridge] Decode failed for \(method) \(displayPath): \(error.localizedDescription). Body: \(rawBody)")
+            throw HelperError(error: "Content unavailable for \(method) \(displayPath). Please try again later.")
         }
     }
 
